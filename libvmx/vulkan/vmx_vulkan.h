@@ -51,6 +51,8 @@ uint32_t VMX_VulkanGetQueueFamily(const VMX_VulkanContext* ctx);
 // second compute pass codes each slice's DC and AC streams bit-exactly as the CPU does, and only
 // the coded streams are read back, so the CPU just writes the frame. When off, or for a frame whose
 // streams would not fit the instance's slice capacity, the encode uses the CPU entropy path.
+// The entropy shader needs 256 invocations per workgroup and 5 storage buffers. On a device without
+// them the context is still created, encodes use CPU entropy and VMX_VulkanGetGpuEntropy returns false.
 void VMX_VulkanSetGpuEntropy(VMX_VulkanContext* ctx, bool enable);
 bool VMX_VulkanGetGpuEntropy(const VMX_VulkanContext* ctx);
 

@@ -664,6 +664,10 @@ inline void VMX_CreateAlignedStrideBuffer(BYTE* src, int srcStride, VMX_SIZE src
 	*aligned = p;
 	*alignedStride = s;
 }
+// Build marker for QA: `strings libvmx.so | grep vmx-aligned-stride-ownership` proves the NDK
+// compiled this header into the shipped library rather than reusing a stale object.
+__attribute__((used)) static const char VMX_AlignedStrideBuildTag[] = "vmx-aligned-stride-ownership-p0-13-gpustack";
+
 inline void VMX_CopyFromAlignedStrideBufferAndFree(BYTE* aligned, int alignedStride, BYTE* dstBuffer, int dstStride, VMX_SIZE dstSize, int bytesPerPixel)
 {
 	// copy+free iff we own the buffer (pointer-identity vs dst).
@@ -683,7 +687,9 @@ inline void VMX_FreeAlignedStrideBuffer(BYTE* aligned, int alignedStride, const 
 {
 	// free iff we OWN it (Create malloc'd -> aligned != original).
 	if (aligned != original)
+	{
 		free(aligned);
+	}
 }
 inline void VMX_CopyToAlignedStrideBuffer(BYTE* aligned, int alignedStride, BYTE* srcBuffer, int srcStride, VMX_SIZE srcSize, int bytesPerPixel)
 {

@@ -139,6 +139,19 @@ void BwPut(uint code, uint len)
     }
 }
 
+// Zero run n > 0: a 1 bit, BitLen(n) - 1 zero bits, then n. From a run of 65536 (reachable from
+// width 4096) the code is longer than 32 bits, so it takes two writes.
+void BwPutRun(uint n)
+{
+    uint bits = BitLen(n);
+    if (bits <= 16u) {
+        BwPut(RunCode(n), 2u * bits);
+    } else {
+        BwPut(1u << (bits - 1u), bits);
+        BwPut(n, bits);
+    }
+}
+
 void BwEnd()
 {
     if (gUsed == 0u) return;
@@ -275,7 +288,7 @@ void main()
                         m &= m - 1u;
                         uint run = firstInBlock ? (zr + pos) : (pos - last - 1u);
                         firstInBlock = false;
-                        if (run != 0u) BwPut(RunCode(run), RunLen(run));
+                        if (run != 0u) BwPutRun(run);
                         uint v = AcValue(AcAt(acBase + h.y, k));
                         BwPut(v, AcLen(v));
                         k++;
@@ -288,7 +301,7 @@ void main()
         }
         if (t == 0u && finalZeros != 0u) {
             BwStart(acRegion, P.AcSliceWords, finalOff);
-            BwPut(RunCode(finalZeros), RunLen(finalZeros));
+            BwPutRun(finalZeros);
             BwEnd();
         }
         dcPlaneBase = (dcPlaneBase + dcTotal + 7u) & ~7u;

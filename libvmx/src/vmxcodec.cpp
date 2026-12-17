@@ -578,9 +578,18 @@ VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_C
 
 #define CHECKBUFF_SAVE(checkNumBytes) \
 { \
-	/* subtraction-based remaining-bytes check — the old \
-	   `(b + n) > maxB` formed an out-of-range pointer (UB). maxB >= b always. */ \
-	if ((size_t)(maxB - b) < (size_t)(checkNumBytes)) return 0; \
+	/* P0 #10 (from the desktop vendored copy): the old form was \
+	   `if ((b + checkNumBytes) > maxB) return 0;`. Two problems. It FORMS the out-of-range \
+	   pointer b+n before comparing it, which is undefined as soon as n points past the end of \
+	   the caller's buffer; and it is a check that a hostile or corrupted n wins outright — n \
+	   negative puts b+n BELOW maxB, the check passes, and the memcpy that follows is handed \
+	   (size_t)(negative) as a length. Compare the bytes that are left instead, and refuse an n \
+	   that cannot be a real write: the slice loops below pass `4 + len`, so anything under 4 \
+	   is either a negative length or a length that wrapped in 32 bits on the way here. \
+	   maxB >= b holds because VMX_SaveTo() rejects maxLen <= 0 before the first use. */ \
+	const long long _remaining = (long long)(maxB - b); \
+	const long long _need = (long long)(checkNumBytes); \
+	if (_need < 4 || _need > _remaining) return 0; \
 } 
 
 inline void VMX_ConfigureInterlaced(VMX_INSTANCE* instance, int interlaced) {

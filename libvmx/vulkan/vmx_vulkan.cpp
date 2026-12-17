@@ -239,6 +239,60 @@ static void FreeGpuEntropyBufs(VMX_VulkanContext* ctx)
 	ctx->entReady = false;
 }
 
+// The entropy shader needs more than Vulkan guarantees: 256 invocations per workgroup (guaranteed: 128)
+// and 5 storage buffers (guaranteed: 4). On failure entPipeline stays null and encode uses CPU entropy;
+// the other pipelines are unaffected. Objects created before a failure are freed by VMX_VulkanDestroy.
+static void CreateEntropyPipeline(VMX_VulkanContext* ctx)
+{
+	VkPhysicalDeviceProperties props{};
+	vkGetPhysicalDeviceProperties(ctx->physDev, &props);
+	const VkPhysicalDeviceLimits& lim = props.limits;
+	if (lim.maxComputeWorkGroupInvocations < 256 || lim.maxComputeWorkGroupSize[0] < 256 ||
+	    lim.maxPerStageDescriptorStorageBuffers < 5)
+		return;
+
+	// 5 SSBO + 1 UBO
+	VkDescriptorSetLayoutBinding bindings[6] = {};
+	for (uint32_t i = 0; i < 6; i++)
+	{
+		bindings[i].binding = i;
+		bindings[i].descriptorType = (i < 5) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+	dslci.bindingCount = 6;
+	dslci.pBindings = bindings;
+	if (vkCreateDescriptorSetLayout(ctx->device, &dslci, nullptr, &ctx->entDsl) != VK_SUCCESS) return;
+
+	VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+	plci.setLayoutCount = 1;
+	plci.pSetLayouts = &ctx->entDsl;
+	if (vkCreatePipelineLayout(ctx->device, &plci, nullptr, &ctx->entPipeLayout) != VK_SUCCESS) return;
+
+	VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	dsai.descriptorPool = ctx->descPool;
+	dsai.descriptorSetCount = 1;
+	dsai.pSetLayouts = &ctx->entDsl;
+	if (vkAllocateDescriptorSets(ctx->device, &dsai, &ctx->entDescSet) != VK_SUCCESS) return;
+
+	VkShaderModuleCreateInfo smci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+	smci.codeSize = sizeof(kVmxEntropyEncodeSpv);
+	smci.pCode = kVmxEntropyEncodeSpv;
+	VkShaderModule mod = VK_NULL_HANDLE;
+	if (vkCreateShaderModule(ctx->device, &smci, nullptr, &mod) != VK_SUCCESS) return;
+
+	VkComputePipelineCreateInfo cpci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+	cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	cpci.stage.module = mod;
+	cpci.stage.pName = "main";
+	cpci.layout = ctx->entPipeLayout;
+	VkResult r = vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &ctx->entPipeline);
+	vkDestroyShaderModule(ctx->device, mod, nullptr);
+	if (r != VK_SUCCESS) ctx->entPipeline = VK_NULL_HANDLE;
+}
+
 static void CreateTimestampPool(VMX_VulkanContext* ctx)
 {
 	uint32_t qfCount = 0;
@@ -377,33 +431,6 @@ static bool CreatePipelines(VMX_VulkanContext* ctx)
 	vkDestroyShaderModule(ctx->device, decMod, nullptr);
 	if (r != VK_SUCCESS) return false;
 
-	// Entropy DSL: 5 SSBO + 1 UBO
-	VkDescriptorSetLayoutBinding entBindings[6] = {};
-	for (uint32_t i = 0; i < 6; i++)
-	{
-		entBindings[i].binding = i;
-		entBindings[i].descriptorType = (i < 5) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-		entBindings[i].descriptorCount = 1;
-		entBindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-	}
-	dslci.bindingCount = 6;
-	dslci.pBindings = entBindings;
-	if (vkCreateDescriptorSetLayout(ctx->device, &dslci, nullptr, &ctx->entDsl) != VK_SUCCESS) return false;
-
-	plci.pSetLayouts = &ctx->entDsl;
-	if (vkCreatePipelineLayout(ctx->device, &plci, nullptr, &ctx->entPipeLayout) != VK_SUCCESS) return false;
-
-	smci.codeSize = sizeof(kVmxEntropyEncodeSpv);
-	smci.pCode = kVmxEntropyEncodeSpv;
-	VkShaderModule entMod = VK_NULL_HANDLE;
-	if (vkCreateShaderModule(ctx->device, &smci, nullptr, &entMod) != VK_SUCCESS) return false;
-
-	cpci2.stage.module = entMod;
-	cpci2.layout = ctx->entPipeLayout;
-	r = vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cpci2, nullptr, &ctx->entPipeline);
-	vkDestroyShaderModule(ctx->device, entMod, nullptr);
-	if (r != VK_SUCCESS) return false;
-
 	// Descriptor pool + sets
 	VkDescriptorPoolSize poolSizes[2] = {
 		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16 },
@@ -422,9 +449,8 @@ static bool CreatePipelines(VMX_VulkanContext* ctx)
 	if (vkAllocateDescriptorSets(ctx->device, &dsai, &ctx->encDescSet) != VK_SUCCESS) return false;
 	dsai.pSetLayouts = &ctx->decDsl;
 	if (vkAllocateDescriptorSets(ctx->device, &dsai, &ctx->decDescSet) != VK_SUCCESS) return false;
-	dsai.pSetLayouts = &ctx->entDsl;
-	if (vkAllocateDescriptorSets(ctx->device, &dsai, &ctx->entDescSet) != VK_SUCCESS) return false;
 
+	CreateEntropyPipeline(ctx);
 	return true;
 }
 
@@ -583,7 +609,7 @@ VkQueue VMX_VulkanGetQueue(const VMX_VulkanContext* ctx) { return ctx ? ctx->que
 uint32_t VMX_VulkanGetQueueFamily(const VMX_VulkanContext* ctx) { return ctx ? ctx->queueFamily : 0; }
 
 void VMX_VulkanSetGpuEntropy(VMX_VulkanContext* ctx, bool enable) { if (ctx) ctx->gpuEntropy = enable; }
-bool VMX_VulkanGetGpuEntropy(const VMX_VulkanContext* ctx) { return ctx ? ctx->gpuEntropy : false; }
+bool VMX_VulkanGetGpuEntropy(const VMX_VulkanContext* ctx) { return ctx && ctx->gpuEntropy && ctx->entPipeline != VK_NULL_HANDLE; }
 
 VMX_ERR VMX_VulkanPrepare(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, bool hasAlpha)
 {
@@ -855,9 +881,6 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 
 	const double t1 = NowMs();
 
-	uint64_t tsv[kTsCount] = {};
-	if (ts) ReadTimestamps(ctx, gpuEntropy ? 3u : 2u, tsv);
-
 	const uint32_t* cursors = static_cast<const uint32_t*>(ctx->encCursorHostBuf.mapped);
 	if (outNonOpaque) *outNonOpaque = (cursors[4u * ctx->sliceCount] != 0u);
 
@@ -896,6 +919,8 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 	const double t2 = NowMs();
 	if (outTiming)
 	{
+		uint64_t tsv[kTsCount] = {};
+		if (ts) ReadTimestamps(ctx, gpuEntropy ? 3u : 2u, tsv);
 		outTiming->gpuSubmitWaitMs = t1 - t0;
 		outTiming->cpuEntropyMs = t2 - t1;
 		outTiming->totalMs = t2 - t0;

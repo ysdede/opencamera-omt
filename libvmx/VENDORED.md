@@ -1,16 +1,23 @@
 # Vendored libvmx
 
-`src/` and `vulkan/` come from ysdede/libvmx, branch `bench/gpu-stack`,
-commit 365984e (libvmx PRs #36, #37 and #38 stacked: NEON/AVX2 work,
-GPU DCT, GPU entropy coding, single-read input).
+`src/` and `vulkan/` come from ysdede/libvmx
+commit 0664933 on master (libvmx PRs #36, #37 and #38 merged: NEON/AVX2 work,
+GPU DCT, GPU entropy coding with the zero-run fix for rows of 4096+ pixels,
+single-read input, and CPU entropy on GPUs without 256-thread workgroups).
 
 Local changes on top of that commit:
 
 - `src/vmxcodec.cpp`: the app's encoder thread cap (`VMX_AvailableCpuCount`,
   from ee94099) is re-applied before `CreateTasks`, so the encoder never
   starts more workers than the CPUs this process may run on.
-- `src/thread_tasks.h`: build tag `VMX_ThreadTaskBuildTag` so provenance
-  shows which task-pool revision is in a .so.
+- `src/vmxcodec.cpp`: `CHECKBUFF_SAVE` keeps the app's stricter form that
+  also refuses a write smaller than 4 bytes. Upstream's form lets a negative
+  slice length through (len + 4 == 0) and memcpy then gets (size_t)-4;
+  qa/vmx-saveto-contract.cpp C2 catches it under ASan.
+- `src/thread_tasks.h`: the app's copy (same code as upstream, longer comments)
+  with build tag `vmx-thread-task-predicate-wait-p0-13-gpustack`.
+- `src/vmxcodec_common.h`: build tag `vmx-aligned-stride-ownership-p0-13-gpustack`
+  and braces on the free check, so the QA mutants still find their anchors.
 
 `vulkan/` is built only into the optional `libvmxgpu.so` (API 24+, see
 `app/src/main/cpp/CMakeLists.txt`). `libomt.so` opens it with `dlopen` when the
