@@ -42,6 +42,27 @@ struct SenderStats {
 };
 
 /**
+ * Which encoder made the frames (for the UI and logcat). The GPU path is opt-in and falls back to the
+ * CPU frame by frame, so both counters can grow in one session.
+ */
+struct EncodePathInfo {
+    bool gpuRequested = false;   // the setting is on
+    bool gpuActive = false;      // a Vulkan encoder context exists right now
+    std::string gpuDevice;       // its device name, empty when none
+    std::string gpuNote;         // why the GPU is not in use (or the last per-frame fallback reason)
+    int64_t gpuFrames = 0;       // frames the GPU encoded
+    int64_t cpuFrames = 0;       // frames the CPU encoded
+    int64_t gpuFallbacks = 0;    // frames the GPU was asked for and the CPU encoded instead
+    double lastEncodeMs = 0.0;   // wall time of the last successful encode (encode + frame write)
+    double lastUploadMs = 0.0;   // GPU path only: copy of the frame into the GPU-visible buffer
+    double lastGpuShaderMs = -1; // GPU path only: DCT/quant pass from GPU timestamps, -1 if none
+    double lastGpuEntropyMs = -1;// GPU path only: entropy pass from GPU timestamps, -1 if none
+    int lastPath = 0;            // 0 nothing encoded yet, 1 CPU, 2 GPU
+};
+
+class GpuEncoder;   // OMTGpuEncode.h, included by OMTSender.cpp only
+
+/**
  * Video frame information (matches libomt.h OMTMediaFrame)
  */
 struct MediaFrame {
@@ -216,6 +237,15 @@ public:
      */
     void setQuality(Quality quality);
 
+    /**
+     * Ask for NV12 frames to be encoded on the GPU (libvmx's Vulkan encoder in libvmxgpu.so).
+     * Off by default. The output is the same bytes the CPU encoder writes; any frame the GPU cannot
+     * take (no library or device, width not a multiple of 16, odd height, interlaced, device error)
+     * is encoded on the CPU instead. Takes effect on the next frame.
+     */
+    void setGpuEncode(bool enable);
+    EncodePathInfo encodePathInfo() const;
+
 private:
     // Configuration
     SenderConfig config_;
@@ -247,6 +277,18 @@ private:
     // same lock that writing it takes, and a test (or an operator polling state for a UI) should not
     // have to hold a Sender it cannot mutate to ask the question.
     mutable std::mutex encoderMutex_;
+
+    // GPU encode (see setGpuEncode). gpu_, gpuNote_, gpuUnavailable_ and gpuRefused* are guarded by
+    // encoderMutex_; the context is only ever used inside encodeFrame().
+    std::atomic<bool> gpuRequested_{false};
+    std::unique_ptr<GpuEncoder> gpu_;
+    bool gpuUnavailable_ = false;     // create() failed; retried only after the setting is toggled
+    int gpuRefusedWidth_ = 0;         // a size the GPU refused: not retried every frame
+    int gpuRefusedHeight_ = 0;
+    std::string gpuNote_;
+    EncodePathInfo pathInfo_;         // counters and last timings, under encoderMutex_
+    // Runs under encoderMutex_. Returns the encoded length, or 0 to send the frame to the CPU.
+    int tryGpuEncodeLocked(const MediaFrame& frame);
     
     // Statistics
     std::atomic<int64_t> totalEncodedBytes_{0};

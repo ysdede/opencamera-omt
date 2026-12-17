@@ -37,6 +37,11 @@
 // Global sender instance (thread-safe access)
 static omt_send_t* g_sender = nullptr;
 static std::mutex g_senderMutex;
+// The "GPU encode" setting, kept here so a sender created after the setting changed gets it too.
+// Guarded by g_senderMutex.
+static bool g_gpuEncode = false;
+extern "C" void omt_send_set_gpu_encode(omt_send_t* instance, int enable);
+extern "C" int omt_send_get_encode_path(omt_send_t* instance, char* out, int maxLength);
 
 // Frame configuration (set during init, used during send)
 static int g_width = 0;
@@ -508,6 +513,7 @@ Java_net_sourceforge_opencamera_OMTSender_nativeInit(
         LOGE("Failed to create OMT sender");
         return JNI_FALSE;
     }
+    if (g_gpuEncode) omt_send_set_gpu_encode(g_sender, 1);
     
     // Store configuration for frame sending
     g_width = width;
@@ -956,6 +962,39 @@ Java_net_sourceforge_opencamera_OMTSender_nativeGetBytesSent(
     std::lock_guard<std::mutex> lock(g_senderMutex);
     if (g_sender == nullptr) return 0;
     return (jlong)omt_send_get_bytes_sent(g_sender);
+}
+
+/**
+ * Turn the GPU (Vulkan) encode on or off. Applies to the running sender and to the next one created.
+ * The Java side only turns it on for devices that report Vulkan 1.1 (API 24+).
+ */
+JNIEXPORT void JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeSetGpuEncode(
+        JNIEnv* env,
+        jobject /* this */,
+        jboolean enable) {
+
+    std::lock_guard<std::mutex> lock(g_senderMutex);
+    g_gpuEncode = enable == JNI_TRUE;
+    LOGI("JNI: GPU encode %s", g_gpuEncode ? "on" : "off");
+    if (g_sender != nullptr) omt_send_set_gpu_encode(g_sender, g_gpuEncode ? 1 : 0);
+}
+
+/**
+ * Which encoder made the last frame, its timing, and why the GPU is not in use if it is not.
+ */
+JNIEXPORT jstring JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeGetEncodePath(
+        JNIEnv* env,
+        jobject /* this */) {
+
+    char buf[512];
+    buf[0] = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_senderMutex);
+        if (g_sender != nullptr) omt_send_get_encode_path(g_sender, buf, (int)sizeof(buf));
+    }
+    return env->NewStringUTF(buf);
 }
 
 extern int omt_send_get_profile(omt_send_t* instance);

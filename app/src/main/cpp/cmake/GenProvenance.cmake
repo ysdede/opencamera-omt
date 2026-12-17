@@ -24,6 +24,10 @@ endif()
 file(GLOB_RECURSE OMT_HASHED
      "${OMT_REPO_ROOT}/libvmx/src/*.cpp"
      "${OMT_REPO_ROOT}/libvmx/src/*.h"
+     "${OMT_REPO_ROOT}/libvmx/src/*.inc"
+     "${OMT_REPO_ROOT}/libvmx/vulkan/*.cpp"
+     "${OMT_REPO_ROOT}/libvmx/vulkan/*.h"
+     "${OMT_REPO_ROOT}/libvmx/vulkan/shaders/*.inl"
      "${OMT_REPO_ROOT}/libomt/cpp/*.cpp"
      "${OMT_REPO_ROOT}/libomt/cpp/*.h"
      "${OMT_REPO_ROOT}/app/src/main/cpp/*.cpp"
@@ -54,7 +58,7 @@ if(OMT_GIT)
   # Only the native inputs count for dirtiness: a dirty README must not mark the build tainted,
   # and a touched vmxcodec.cpp must.
   execute_process(COMMAND "${OMT_GIT}" status --porcelain --
-                        libvmx/src libomt/cpp app/src/main/cpp
+                        libvmx/src libvmx/vulkan libomt/cpp app/src/main/cpp
                   WORKING_DIRECTORY "${OMT_REPO_ROOT}"
                   OUTPUT_VARIABLE dirty OUTPUT_STRIP_TRAILING_WHITESPACE
                   ERROR_QUIET RESULT_VARIABLE drc)

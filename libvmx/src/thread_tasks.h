@@ -30,14 +30,10 @@
 #include <condition_variable>
 #include <functional>
 
-// Build marker for QA (skill opencamera-omt-android, rule 4: "verify the native lib was really
-// rebuilt"). `strings libvmx.so | grep vmx-thread-task` is how the APK build proves
-// the NDK compiled this header into the shipped library rather than reusing a stale object file.
-// File scope, not a struct member: an in-class `static` with an initialiser is a declaration.
-// p0-12: the VMX_Create worker-thread cap (min(VMX_BITRATE_TABLE value, CPUs this process may
-// really run on)). Bumped because that change lives in vmxcodec.cpp, which this header is pulled
-// into — so a libvmx.so that still says p0-11 was linked from stale objects.
-__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-12-threadcap";
+// Build marker for QA (opencamera-omt): `strings libvmx.so | grep vmx-thread-task` proves the NDK
+// compiled this header into the shipped library rather than reusing a stale object file.
+// p0-13: libvmx re-vendored from ysdede/libvmx bench/gpu-stack (365984e), thread cap re-applied.
+__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-13-gpustack";
 
 struct ThreadTask
 {
@@ -51,20 +47,12 @@ struct ThreadTask
 	void Join()
 	{
 		std::unique_lock<std::mutex> lock(mtx);
-		// P0 #11 (ported from the desktop vendored copy): wait on the CONDITION, not on the
-		// notification. The old body was
-		//     if (queue.size() > 0) complete.wait(lock);
-		// and std::condition_variable::wait is explicitly allowed to return spuriously — without
-		// any notify at all. Join() then reported "the slice work is finished" while tasks were
-		// still queued. Its callers are VMX_Decode/VMX_Encode (vmxcodec.cpp:930 and :1708), which
-		// return straight into the slice streams, so VMX_Destroy — and the resolution-change path
-		// in VMX_SetDimensions that recreates the pool — could free streams a worker was still
-		// writing to. Use-after-free with no diagnostic, on the wake that nobody schedules.
-		//
-		// queue.empty() is the right predicate: a task runs with mtx held (below), so the worker
-		// only reaches cv.wait — the one place it releases mtx and lets Join in — after the queue
-		// has actually drained.
-		complete.wait(lock, [this] { return queue.empty(); });
+		// predicate-guarded wait — the old bare complete.wait()
+		// returned on a spurious wake, before queued work actually ran. Because
+		// tasks execute while holding mtx (below), the worker only reaches
+		// cv.wait (releasing mtx) when the queue is empty AND no task is running,
+		// so queue.empty() is the correct completion condition here.
+		complete.wait(lock, [this]{ return queue.empty(); });
 	}
 
 	void TaskLoop()
@@ -72,27 +60,16 @@ struct ThreadTask
 		std::unique_lock<std::mutex> lock(mtx);
 		for (;;)
 		{
-			// P0 #11: `running` is read only under mtx. The old loop tested `while (running)`
-			// OUTSIDE the lock, so Destroy() could clear running and fire its notify_all() in the
-			// window between that test and the cv.wait() further down: the worker went to sleep
-			// after the only wakeup had already been delivered, and thread.join() inside Destroy()
-			// blocked forever. A hung encoder thread, not a crash — which is why it took a read of
-			// the desktop copy to find it. The predicate re-checks running under the mutex it is
-			// waiting on, so no wakeup can be lost.
-			cv.wait(lock, [this] { return !running || !queue.empty(); });
-			if (!running)
-			{
-				complete.notify_all();
-				break;
-			}
+			// read `running` only under mtx via the predicate.
+			cv.wait(lock, [this]{ return !running || !queue.empty(); });
+			if (!running) { complete.notify_all(); break; }
 			std::function<void()> func = std::move(queue.front());
 			queue.pop();
-			func();  // executed while holding mtx (serialized), exactly as before
+			func();  // executed while holding mtx (serialized), as before
 			if (queue.empty())
 				complete.notify_all();
 		}
 	}
-
 	void Initialize()
 	{
 		running = true;
@@ -148,13 +125,7 @@ static void DestroyTasks(ThreadTasks* tasks)
 			ThreadTask* task = tasks->tasks[i];
 			delete task;
 		}
-		// CreateTasks allocates three things: the struct, the ThreadTask*[] array, and each task.
-		// This function freed two of them, so the array leaked — 16 bytes per VMX_Create, and
-		// Sender::createEncoder() calls VMX_Create again on every resolution change. ASan caught it
-		// in qa/build-host.sh; the desktop vendored copy of this same file (nodos-yded-linux
-		// plugins/yd.net.ompout/vendor/libvmx/src/thread_tasks.h:123) already had this line.
-		delete[] tasks->tasks;
-		tasks->tasks = nullptr;
+		delete[] tasks->tasks;  // free the ThreadTask*[] array (was leaked)
 		delete tasks;
 	}
 }

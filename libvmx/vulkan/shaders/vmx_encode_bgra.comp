@@ -1,0 +1,412 @@
+#version 450
+/*
+ * MIT License — Bit-exact VMX 8-bit BGRA/BGRX -> compact quantized coefficients
+ * Vulkan compute shader (RGB->YUV4224 + 8x8 Integer FDCT + Quant + ZigZag + Per-slice compaction).
+ *
+ * One workgroup (16x8 = 128 threads) processes one 16x8 pixel macroblock pair:
+ *   - 2 Y blocks (8x8 each)
+ *   - 1 U block (8x8, 4:2:2 horizontally subsampled)
+ *   - 1 V block (8x8, 4:2:2 horizontally subsampled)
+ *   - 2 A blocks (8x8 each, when HasAlpha != 0)
+ *
+ * Pure #version 450 GLSL — no int16/int64 extensions required.
+ */
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InputPixels {
+    uint Pixels[];
+} Src;
+
+layout(std430, binding = 1) writeonly buffer BlockHeaders {
+    uvec4 Blocks[];
+} OutHdr;
+
+layout(std430, binding = 2) writeonly buffer AcWords {
+    uint Words[];
+} OutAc;
+
+layout(std430, binding = 3) buffer SliceCursors {
+    uint Cursors[]; // [0 .. 4*SliceCount - 1]: per-(plane,slice) AC word cursor; [4*SliceCount]: nonOpaqueFlag
+} AtomicCur;
+
+layout(std140, binding = 4) uniform EncodeParamsBlock {
+    uint Width;
+    uint Height;
+    uint AlignedHeight;
+    uint StridePixels;
+
+    uint SliceCount;
+    uint ColorSpace;   // 601 or 709
+    uint DcShift;
+    uint HasAlpha;
+
+    uvec4 PlaneBlockCols;      // (Y, U, V, A)
+    uvec4 PlaneHdrBase;        // block index base in OutHdr.Blocks
+    uvec4 PlaneAcBase;         // uint32 word base in OutAc.Words
+    uvec4 PlaneSliceAcStride;  // uint32 words per slice per plane
+
+    uvec4 Corr[16];            // 64 x uint16 stored as uint32
+    uvec4 Recip[16];           // 64 x uint16 stored as uint32
+    uvec4 Scale[16];           // 64 x uint16 stored as uint32
+} Params;
+
+// Shared memory for 16x8 macroblock pair
+shared int sY[8][16];
+shared int sUpx[8][16];
+shared int sVpx[8][16];
+shared int sA[8][16];
+shared uint sNonOpaque;
+
+// 6 blocks x 64 int coefficients: 0=Y0, 1=Y1, 2=U, 3=V, 4=A0, 5=A1
+shared int sBlk[6][64];
+shared uint sAcWordOff[6];
+shared uint sAcWordCnt[6];
+shared uint sAcPacked[6][32];
+
+const int ZIGZAG[64] = int[64](
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+);
+
+// Signed 16-bit FDCT row tables (exact match to ftab1..4_256 in libvmx)
+const int FTAB[4][32] = int[4][32](
+    // ftab1 (rows 0, 4): 4 groups of 8 signed int16
+    int[32](
+        16384,  16384,  22725,  19266,  -8867, -21407, -22725, -12873,
+        16384,  16384,  12873,   4520,  21407,   8867,  19266,  -4520,
+        16384, -16384,  12873, -22725,  21407,  -8867,  19266, -22725,
+       -16384,  16384,   4520,  19266,   8867, -21407,   4520, -12873
+    ),
+    // ftab2 (rows 1, 7)
+    int[32](
+        22725,  22725,  31521,  26722, -12299, -29692, -31521, -17855,
+        22725,  22725,  17855,   6270,  29692,  12299,  26722,  -6270,
+        22725, -22725,  17855, -31521,  29692, -12299,  26722, -31521,
+       -22725,  22725,   6270,  26722,  12299, -29692,   6270, -17855
+    ),
+    // ftab3 (rows 2, 6)
+    int[32](
+        21407,  21407,  29692,  25172, -11585, -27969, -29692, -16819,
+        21407,  21407,  16819,   5906,  27969,  11585,  25172,  -5906,
+        21407, -21407,  16819, -29692,  27969, -11585,  25172, -29692,
+       -21407,  21407,   5906,  25172,  11585, -27969,   5906, -16819
+    ),
+    // ftab4 (rows 3, 5)
+    int[32](
+        19266,  19266,  26722,  22654, -10426, -25172, -26722, -15137,
+        19266,  19266,  15137,   5315,  25172,  10426,  22654,  -5315,
+        19266, -19266,  15137, -26722,  25172, -10426,  22654, -26722,
+       -19266,  19266,   5315,  22654,  10426, -25172,   5315, -15137
+    )
+);
+
+const int ROW_FTAB_IDX[8] = int[8](0, 1, 2, 3, 0, 3, 2, 1);
+
+int sat16(int x) { return clamp(x, -32768, 32767); }
+int adds16(int a, int b) { return clamp(a + b, -32768, 32767); }
+int subs16(int a, int b) { return clamp(a - b, -32768, 32767); }
+int wrap16(int x) { return bitfieldExtract(x, 0, 16); }
+int slli16(int a, int s) { return wrap16(a << s); }
+int mulhi16(int a, int b) { return (a * b) >> 16; }
+
+uint loadCorr(int idx)  { return Params.Corr[idx >> 2][idx & 3]; }
+uint loadRecip(int idx) { return Params.Recip[idx >> 2][idx & 3]; }
+uint loadScale(int idx) { return Params.Scale[idx >> 2][idx & 3]; }
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..15
+    uint ty = gl_LocalInvocationID.y; // 0..7
+    uint lid = ty * 16u + tx;         // 0..127
+
+    uint mbX = gl_WorkGroupID.x;      // 0 .. blockColsUV - 1
+    uint mbY = gl_WorkGroupID.y;      // 0 .. alignedHeight/8 - 1
+
+    uint px = mbX * 16u + tx;
+    uint py = mbY * 8u + ty;
+
+    if (lid == 0u) sNonOpaque = 0u;
+    barrier();
+
+    // 1. Fetch pixel and perform bit-exact RGB -> Y, U_px, V_px, A
+    int yVal = 0;
+    int uVal = 0;
+    int vVal = 0;
+    int aVal = 255;
+
+    if (px < Params.Width && py < Params.Height) {
+        uint word = Src.Pixels[py * Params.StridePixels + px];
+        int B = int(word & 0xFFu);
+        int G = int((word >> 8u) & 0xFFu);
+        int R = int((word >> 16u) & 0xFFu);
+        int A = int((word >> 24u) & 0xFFu);
+
+        if (Params.ColorSpace == 601u) {
+            yVal = (B * 25 + G * 129 + R * 66 + 4224) >> 8;
+            uVal = (B * 112 - G * 74 - R * 38 + 128) >> 8;
+            vVal = (-B * 18 - G * 94 + R * 112 + 128) >> 8;
+        } else {
+            yVal = (B * 16 + G * 157 + R * 47 + 4224) >> 8;
+            uVal = (B * 112 - G * 86 - R * 26 + 128) >> 8;
+            vVal = (-B * 10 - G * 102 + R * 112 + 128) >> 8;
+        }
+        aVal = A;
+        if (Params.HasAlpha != 0u && A != 255) {
+            sNonOpaque = 1u;
+        }
+    }
+
+    sY[ty][tx] = yVal;
+    sUpx[ty][tx] = uVal;
+    sVpx[ty][tx] = vVal;
+    sA[ty][tx] = aVal;
+
+    barrier();
+
+    if (lid == 0u && sNonOpaque != 0u) {
+        uint flagIdx = 4u * Params.SliceCount;
+        if (AtomicCur.Cursors[flagIdx] == 0u) {
+            atomicOr(AtomicCur.Cursors[flagIdx], 1u);
+        }
+    }
+
+    // 2. Populate the 6 (or 4) 8x8 blocks in sBlk[b][row*8 + col] with addVal applied
+    //    Plane 0 (Y0, Y1) and Plane 3 (A0, A1): addVal = -128. Plane 1 (U) and Plane 2 (V): addVal = 0.
+    uint numBlocks = (Params.HasAlpha != 0u) ? 6u : 4u;
+    if (tx < 8u) {
+        // Y0 (b=0)
+        sBlk[0][ty * 8u + tx] = sY[ty][tx] - 128;
+        // U (b=2): exact 4:2:2 pair average ((u0 + u1) >> 1) + 128, clamped [0,255]
+        uint pxPair = mbX * 16u + tx * 2u;
+        int uSub = 128;
+        int vSub = 128;
+        if (pxPair < Params.Width && py < Params.Height) {
+            uSub = clamp(((sUpx[ty][tx * 2u] + sUpx[ty][tx * 2u + 1u]) >> 1) + 128, 0, 255);
+            vSub = clamp(((sVpx[ty][tx * 2u] + sVpx[ty][tx * 2u + 1u]) >> 1) + 128, 0, 255);
+        }
+        sBlk[2][ty * 8u + tx] = uSub;
+        sBlk[3][ty * 8u + tx] = vSub;
+        if (Params.HasAlpha != 0u) {
+            sBlk[4][ty * 8u + tx] = sA[ty][tx] - 128;
+        }
+    } else {
+        uint c = tx - 8u;
+        // Y1 (b=1)
+        sBlk[1][ty * 8u + c] = sY[ty][tx] - 128;
+        if (Params.HasAlpha != 0u) {
+            sBlk[5][ty * 8u + c] = sA[ty][tx] - 128;
+        }
+    }
+
+    barrier();
+
+    // 3. 1D Column FDCT (8 columns per block -> 48 threads active for 6 blocks)
+    if (lid < numBlocks * 8u) {
+        uint b = lid >> 3u;
+        uint col = lid & 7u;
+
+        int in0 = sBlk[b][0u * 8u + col];
+        int in1 = sBlk[b][1u * 8u + col];
+        int in2 = sBlk[b][2u * 8u + col];
+        int in3 = sBlk[b][3u * 8u + col];
+        int in4 = sBlk[b][4u * 8u + col];
+        int in5 = sBlk[b][5u * 8u + col];
+        int in6 = sBlk[b][6u * 8u + col];
+        int in7 = sBlk[b][7u * 8u + col];
+
+        int xmm0 = subs16(in0, in7);
+        int xmm7 = adds16(in7, in0);
+        int xmm2 = subs16(in2, in5);
+        int xmm5 = adds16(in5, in2);
+        int xmm3 = subs16(in3, in4);
+        int xmm4 = adds16(in4, in3);
+        int xmm1 = subs16(in1, in6);
+        int xmm6 = adds16(in6, in1);
+
+        int tm03 = subs16(xmm7, xmm4);
+        int tm12 = subs16(xmm6, xmm5);
+        xmm4 = adds16(xmm4, xmm4);
+        xmm5 = adds16(xmm5, xmm5);
+        int tp03 = adds16(xmm4, tm03);
+        int tp12 = adds16(xmm5, tm12);
+
+        // SHIFT_FRW_COL = 3
+        xmm2 = slli16(xmm2, 4);
+        xmm1 = slli16(xmm1, 4);
+        tp03 = slli16(tp03, 3);
+        tp12 = slli16(tp12, 3);
+        tm03 = slli16(tm03, 3);
+        tm12 = slli16(tm12, 3);
+        xmm3 = slli16(xmm3, 3);
+        xmm0 = slli16(xmm0, 3);
+
+        int out4 = subs16(tp03, tp12);
+        int diff = subs16(xmm1, xmm2);
+        tp12 = adds16(tp12, tp12);
+        xmm2 = adds16(xmm2, xmm2);
+        int out0 = adds16(tp12, out4);
+        int sum  = adds16(xmm2, diff);
+
+        // Tan2 = 27146
+        int out6 = subs16(mulhi16(27146, tm03), tm12) | 1;
+        int out2 = adds16(mulhi16(27146, tm12), tm03) | 1;
+
+        // Sqrt2 = 23170
+        int tp65 = mulhi16(sum, 23170) | 1;
+        int tm65 = mulhi16(diff, 23170);
+
+        int tm465 = subs16(xmm3, tm65);
+        int tm765 = subs16(xmm0, tp65);
+        int tp765 = adds16(tp65, xmm0);
+        int tp465 = adds16(tm65, xmm3);
+
+        // Tan3 = -21746 (unsigned 43790 as signed int16), Tan1 = 13036
+        int tmp3 = adds16(mulhi16(tm465, -21746), tm465);
+        int tmp4 = mulhi16(tp465, 13036);
+        int tmp5 = adds16(mulhi16(tm765, -21746), tm765);
+        int tmp6 = mulhi16(tp765, 13036);
+
+        int out1 = adds16(tmp4, tp765);
+        int out3 = subs16(tm765, tmp3);
+        int out5 = adds16(tm465, tmp5);
+        int out7 = subs16(tmp6, tp465);
+
+        sBlk[b][0u * 8u + col] = out0;
+        sBlk[b][1u * 8u + col] = out1;
+        sBlk[b][2u * 8u + col] = out2;
+        sBlk[b][3u * 8u + col] = out3;
+        sBlk[b][4u * 8u + col] = out4;
+        sBlk[b][5u * 8u + col] = out5;
+        sBlk[b][6u * 8u + col] = out6;
+        sBlk[b][7u * 8u + col] = out7;
+    }
+
+    barrier();
+
+    // 4. 1D Row FDCT + Quantization (8 rows per block -> 48 threads active)
+    if (lid < numBlocks * 8u) {
+        uint b = lid >> 3u;
+        uint row = lid & 7u;
+        int ti = ROW_FTAB_IDX[row];
+
+        int v0 = sBlk[b][row * 8u + 0u];
+        int v1 = sBlk[b][row * 8u + 1u];
+        int v2 = sBlk[b][row * 8u + 2u];
+        int v3 = sBlk[b][row * 8u + 3u];
+        int v4 = sBlk[b][row * 8u + 4u];
+        int v5 = sBlk[b][row * 8u + 5u];
+        int v6 = sBlk[b][row * 8u + 6u];
+        int v7 = sBlk[b][row * 8u + 7u];
+
+        int s0 = adds16(v0, v7);
+        int s1 = adds16(v1, v6);
+        int s2 = adds16(v2, v5);
+        int s3 = adds16(v3, v4);
+        int d0 = subs16(v0, v7);
+        int d1 = subs16(v1, v6);
+        int d2 = subs16(v2, v5);
+        int d3 = subs16(v3, v4);
+
+        // SHIFT_FRW_ROW = 16, RND_FRW_ROW = 32768
+        int r[8];
+        r[0] = sat16((s0 * FTAB[ti][0]  + s1 * FTAB[ti][1]  + s2 * FTAB[ti][8]  + s3 * FTAB[ti][9]  + 32768) >> 16);
+        r[1] = sat16((d0 * FTAB[ti][2]  + d1 * FTAB[ti][3]  + d2 * FTAB[ti][10] + d3 * FTAB[ti][11] + 32768) >> 16);
+        r[2] = sat16((s2 * FTAB[ti][4]  + s3 * FTAB[ti][5]  + s0 * FTAB[ti][12] + s1 * FTAB[ti][13] + 32768) >> 16);
+        r[3] = sat16((d2 * FTAB[ti][6]  + d3 * FTAB[ti][7]  + d0 * FTAB[ti][14] + d1 * FTAB[ti][15] + 32768) >> 16);
+        r[4] = sat16((s0 * FTAB[ti][16] + s1 * FTAB[ti][17] + s2 * FTAB[ti][24] + s3 * FTAB[ti][25] + 32768) >> 16);
+        r[5] = sat16((d0 * FTAB[ti][18] + d1 * FTAB[ti][19] + d2 * FTAB[ti][26] + d3 * FTAB[ti][27] + 32768) >> 16);
+        r[6] = sat16((s2 * FTAB[ti][20] + s3 * FTAB[ti][21] + s0 * FTAB[ti][28] + s1 * FTAB[ti][29] + 32768) >> 16);
+        r[7] = sat16((d2 * FTAB[ti][22] + d3 * FTAB[ti][23] + d0 * FTAB[ti][30] + d1 * FTAB[ti][31] + 32768) >> 16);
+
+        // Quantize (exact match to _mm256_abs_epi16 -> add -> mulhi_epu16 -> mulhi_epu16 -> sign_epi16)
+        for (int c = 0; c < 8; c++) {
+            int idx = int(row * 8u) + c;
+            int val = r[c];
+            uint av = uint(abs(val)) & 0xFFFFu;
+            uint q = (av + loadCorr(idx)) & 0xFFFFu;
+            q = (q * loadRecip(idx)) >> 16u;
+            q = (q * loadScale(idx)) >> 16u;
+            int qs = (val < 0) ? -int(q) : ((val > 0) ? int(q) : 0);
+            sBlk[b][idx] = qs;
+        }
+    }
+
+    barrier();
+
+    // 5. ZigZag + Compact pack into shared sAcPacked[6][32] (no local-memory array spill!)
+    if (lid < numBlocks) {
+        uint b = lid;
+        uint planeIdx = (b <= 1u) ? 0u : ((b == 2u) ? 1u : ((b == 3u) ? 2u : 3u));
+        uint bx = (planeIdx == 0u || planeIdx == 3u) ? (mbX * 2u + (b & 1u)) : mbX;
+        uint blockCols = Params.PlaneBlockCols[planeIdx];
+        sAcWordCnt[b] = 0u;
+        sAcWordOff[b] = 0u;
+        if (bx < blockCols) {
+            int dc = sBlk[b][0];
+            if (Params.DcShift != 0u) {
+                int dcRound = 1 << int(Params.DcShift - 1u);
+                dc = (dc + dcRound) >> int(Params.DcShift);
+            }
+
+            uint maskLo = 0u;
+            uint maskHi = 0u;
+            uint nzCnt = 0u;
+            uint pendingLo = 0u;
+
+            for (uint z = 1u; z < 64u; z++) {
+                int v = sBlk[b][ZIGZAG[z]];
+                if (v != 0) {
+                    if (z < 32u) maskLo |= (1u << z);
+                    else         maskHi |= (1u << (z - 32u));
+                    uint u16 = uint(v) & 0xFFFFu;
+                    if ((nzCnt & 1u) == 0u) {
+                        pendingLo = u16;
+                    } else {
+                        sAcPacked[b][nzCnt >> 1u] = pendingLo | (u16 << 16u);
+                    }
+                    nzCnt++;
+                }
+            }
+            if ((nzCnt & 1u) != 0u) {
+                sAcPacked[b][nzCnt >> 1u] = pendingLo;
+            }
+
+            uint sliceIdx = mbY >> 1u;
+            uint hdrIdx = Params.PlaneHdrBase[planeIdx] + mbY * blockCols + bx;
+            uint acWordOffset = 0u;
+
+            if (nzCnt > 0u) {
+                uint wordCnt = (nzCnt + 1u) >> 1u;
+                uint curIdx = planeIdx * Params.SliceCount + sliceIdx;
+                uint relWord = atomicAdd(AtomicCur.Cursors[curIdx], wordCnt);
+                uint sliceBase = sliceIdx * Params.PlaneSliceAcStride[planeIdx];
+                acWordOffset = sliceBase + relWord;
+                sAcWordOff[b] = Params.PlaneAcBase[planeIdx] + acWordOffset;
+                sAcWordCnt[b] = wordCnt;
+            }
+
+            OutHdr.Blocks[hdrIdx] = uvec4(uint(dc), acWordOffset, maskLo, maskHi);
+        }
+    }
+
+    barrier();
+
+    // 6. Coalesced parallel write of packed AC words (all 128 threads participate: up to 32 words/block)
+    uint wb = lid >> 5u;   // 0..3
+    uint wi = lid & 31u;   // 0..31
+    if (wi < sAcWordCnt[wb]) {
+        OutAc.Words[sAcWordOff[wb] + wi] = sAcPacked[wb][wi];
+    }
+    if (Params.HasAlpha != 0u && wb < 2u) {
+        uint wb2 = wb + 4u; // blocks 4, 5 (A0, A1)
+        if (wi < sAcWordCnt[wb2]) {
+            OutAc.Words[sAcWordOff[wb2] + wi] = sAcPacked[wb2][wi];
+        }
+    }
+}
