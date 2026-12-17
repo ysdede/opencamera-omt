@@ -194,7 +194,7 @@
         <SwitchPreference
             android:key="preference_omt_gpu_encode"
             android:title="GPU Encoding (Vulkan, experimental)"
-            android:summary="Encode on the GPU instead of the CPU. Same stream on the wire; frames the GPU cannot take are encoded on the CPU. Needs Vulkan 1.1 (Android 7+). Encoder and timing are logged under OMTStreamingManager."
+            android:summary="Encode on the GPU to use far less CPU; on desktop GPUs it did not encode faster than the CPU for frames in memory. Same stream on the wire; frames or GPUs it cannot take are encoded on the CPU. Needs Vulkan 1.1 (Android 7+). Encoder and timing are logged under OMTStreamingManager."
             android:defaultValue="false"
             android:dependency="preference_omt_streaming_enabled"
             />

@@ -18,6 +18,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -102,8 +103,26 @@ OMT_VMXGPU_EXPORT OmtVmxGpu* omt_vmxgpu_create(char* why, int whyLen) {
         delete g;
         return nullptr;
     }
+    // The camera frame is in CPU memory. Measured on desktop GPUs (Dec 17), the GPU path with CPU
+    // entropy coding is 2.1-2.2x slower than the plain CPU encoder for frames that start in RAM, in
+    // every case tried; only GPU entropy coding pays for the trip (12-17x less CPU time). So a GPU
+    // whose limits cannot run the entropy shader (256 invocations per workgroup, 5 storage buffers)
+    // is refused here and the sender stays on the CPU encoder.
+    // QA seam (qa/gpu-encode.cpp G8): behave like a GPU without the entropy shader's limits.
+    if (getenv("OMT_VMXGPU_QA_NO_GPU_ENTROPY")) VMX_VulkanSetGpuEntropy(g->ctx, false);
+    if (!VMX_VulkanGetGpuEntropy(g->ctx)) {
+        char text[256];
+        snprintf(text, sizeof(text), "%s cannot run GPU entropy coding (needs 256-thread workgroups and "
+                 "5 storage buffers); the CPU encoder is faster for camera frames",
+                 VMX_VulkanDeviceName(g->ctx));
+        GPU_LOGW("%s", text);
+        SetWhy(why, whyLen, text);
+        VMX_VulkanDestroy(g->ctx);
+        delete g;
+        return nullptr;
+    }
     g->device = VMX_VulkanGetDevice(g->ctx);
-    GPU_LOGI("Vulkan device: %s", VMX_VulkanDeviceName(g->ctx));
+    GPU_LOGI("Vulkan device: %s (GPU entropy coding on)", VMX_VulkanDeviceName(g->ctx));
     return g;
 }
 

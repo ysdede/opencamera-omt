@@ -20,6 +20,8 @@
  *   G5  interlaced 1080: never offered to the GPU, encoded on the CPU, bytes identical.
  *   G6  setGpuEncode(false): the context is released and frames go to the CPU.
  *   G7  a library path that does not exist: no GPU, every frame on the CPU, bytes identical, reason named.
+ *   G8  a GPU that cannot run GPU entropy coding is refused: camera frames start in RAM, where the GPU
+ *       path with CPU entropy coding was measured slower than the CPU encoder in every case.
  *
  * On a host this normally runs on lavapipe (Mesa's CPU Vulkan). That proves the bytes, not the speed:
  * the timings it prints are not GPU timings and are not reported as such.
@@ -203,6 +205,18 @@ int main() {
                p.gpuNote.find("cannot load") != std::string::npos,
            "G7: no library: CPU encode, identical, reason named ('" + p.gpuNote + "')");
         if (lib) setenv("OMT_VMXGPU_LIB", lib, 1);
+    }
+
+    {
+        setenv("OMT_VMXGPU_QA_NO_GPU_ENTROPY", "1", 1);
+        Sender cpu(cfg("qa-cpu-8", Quality::Default)), gpu(cfg("qa-gpu-8", Quality::Default));
+        gpu.setGpuEncode(true);
+        RunResult r = compare(cpu, gpu, 1920, 1080, 1920, 709, 0, 5);
+        EncodePathInfo p = gpu.encodePathInfo();
+        ok(r.identical == 5 && p.gpuFrames == 0 && p.cpuFrames == 5 && !p.gpuActive &&
+               p.gpuNote.find("GPU entropy") != std::string::npos,
+           "G8: no GPU entropy coding: the GPU is refused, CPU encode, identical ('" + p.gpuNote + "')");
+        unsetenv("OMT_VMXGPU_QA_NO_GPU_ENTROPY");
     }
 
     std::printf("RESULT: %s (%d failure%s)\n", failures ? "FAIL" : "PASS", failures, failures == 1 ? "" : "s");
