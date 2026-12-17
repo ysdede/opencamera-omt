@@ -100,3 +100,63 @@ VMX_ERR VMX_VulkanDecodeToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx
 bool VMX_VulkanCreateBuffer(VMX_VulkanContext* ctx, VkDeviceSize size, VkBufferUsageFlags usage,
                             VkMemoryPropertyFlags props, VkBuffer* outBuf, VkDeviceMemory* outMem);
 bool VMX_VulkanCopyBufferSync(VMX_VulkanContext* ctx, VkBuffer src, VkBuffer dst, VkDeviceSize size);
+
+// ---------------------------------------------------------------------------
+// Multi-slot asynchronous pipelined encode ring (depth 1..8, GPU entropy).
+//
+// Overlaps CPU host-staging writes and bitstream framing with GPU compute/DMA
+// across multiple frames in flight. Multiple VMX_VulkanEncodeRing instances
+// (e.g. multi-channel 4K60 streams) may safely share one VMX_VulkanContext
+// across threads; queue submissions are serialized internally.
+//
+// Threading: one ring (and the VMX_INSTANCE passed with it) belongs to one thread at a time; do not
+// submit to it from one thread and wait on it from another without your own locking. Destroy every
+// ring before VMX_VulkanDestroy of its context.
+// ---------------------------------------------------------------------------
+struct VMX_VulkanEncodeRing;
+
+// Create an encode ring sized for (vmx width/height, hasAlpha) with `depth` slots (clamped to [1, 8]).
+// Requires GPU entropy support (VMX_VulkanGetGpuEntropy(ctx) == true) and width % 16 == 0.
+// Set enableHostStaging=true to allocate per-slot host-visible upload staging buffers for RAM input
+// (VMX_VulkanEncodeRingSubmitHost / VMX_VulkanEncodeRingMapHostInput).
+// Returns nullptr if unsupported or allocation fails.
+VMX_VulkanEncodeRing* VMX_VulkanCreateEncodeRing(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                                 bool hasAlpha, int depth = 3,
+                                                 bool enableHostStaging = false);
+void VMX_VulkanDestroyEncodeRing(VMX_VulkanEncodeRing* ring);
+int VMX_VulkanEncodeRingDepth(const VMX_VulkanEncodeRing* ring);
+
+// Direct pointer to slot's mapped host-visible BGRA/BGRX upload staging buffer (width * height * 4 bytes).
+// Valid only when created with enableHostStaging=true and the slot is not currently in flight.
+// Callers (e.g. capture cards or decoders) can write directly here and pass srcHostPixels=nullptr
+// to VMX_VulkanEncodeRingSubmitHost() to eliminate an extra CPU memcpy.
+BYTE* VMX_VulkanEncodeRingMapHostInput(VMX_VulkanEncodeRing* ring, int slotIndex);
+
+// Submit a GPU-resident BGRA/BGRX device buffer into `slotIndex` (non-blocking).
+// Returns false if `slotIndex` is invalid or still in flight (call Wait first).
+bool VMX_VulkanEncodeRingSubmitDeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                            int slotIndex, VkBuffer srcBgraDeviceBuf,
+                                            uint32_t stridePixels);
+
+// Submit a RAM-resident BGRA/BGRX frame into `slotIndex` (non-blocking; requires enableHostStaging=true).
+// If srcHostPixels != nullptr, copies width*height*4 bytes (or row-by-row when strideBytes > width*4)
+// into the slot's staging buffer before uploading to GPU.
+// If srcHostPixels == nullptr, uploads whatever the caller wrote via VMX_VulkanEncodeRingMapHostInput().
+bool VMX_VulkanEncodeRingSubmitHost(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                    int slotIndex, const BYTE* srcHostPixels,
+                                    uint32_t strideBytes = 0);
+
+// Wait for `slotIndex` to finish on the GPU and frame the resulting VMX1 bitstream into dstBitstream.
+// The frame is written with the quality and DC shift that were on `vmx` when it was submitted, so the
+// VMX1 header matches the GPU quantization. The settings you have on `vmx` are left as they are, and the
+// adaptive bitrate step (VMX_SetEncodingParameters targets) is then applied to them, as VMX_SaveTo does.
+// Frames complete in the order you Wait for them, so with depth N the quality reacts to the size of
+// a frame up to N-1 frames later than the synchronous calls do.
+// A device source buffer must stay unchanged until Wait returns (the GPU reads it until then).
+// Falls back to CPU entropy automatically on overflow, from the slot's own data: the source buffer is
+// not read again after the GPU has finished with it.
+// Returns encoded byte count (>0 on success, 0 on error or if slot was not in flight).
+int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int slotIndex,
+                             BYTE* dstBitstream, int maxBitstreamLen,
+                             bool* outNonOpaque = nullptr,
+                             VMX_VulkanTiming* outTiming = nullptr);

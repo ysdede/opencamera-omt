@@ -129,6 +129,15 @@ VMX_API int VMX_SaveFromSliceStreams(VMX_INSTANCE* instance, int planeCount, int
                                      const uint32_t* lengths, BYTE* dst, int maxLen);
 
 /**
+* Apply the bitrate control step to the instance's quality, given the length of the frame that was
+* just written. VMX_SaveTo and VMX_SaveFromSliceStreams already do this; call it yourself only
+* when you restored the instance's quality after writing a frame (for example an asynchronous
+* encoder that writes each frame with the quality it was submitted at). It does nothing unless
+* VMX_SetEncodingParameters set a target range, or when prevFrameLength is 0.
+*/
+VMX_API void VMX_AdjustBitrate(VMX_INSTANCE* instance, int prevFrameLength);
+
+/**
 * Capacity in bytes of one slice's DC stream and of one slice's AC stream (every slice of an
 * instance has the same). A stream longer than this cannot be written by VMX_SaveTo or
 * VMX_SaveFromSliceStreams, so an external entropy coder sizes its per-slice output with it and

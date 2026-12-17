@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -163,6 +164,7 @@ struct VMX_VulkanContext {
 	VkQueue queue = VK_NULL_HANDLE;
 	uint32_t queueFamily = 0;
 	char deviceName[256] = {};
+	std::mutex queueMtx;
 
 	VkCommandPool cmdPool = VK_NULL_HANDLE;
 	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
@@ -740,8 +742,11 @@ static bool EnsureGpuEntropy(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx)
 		VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 		si.commandBufferCount = 1;
 		si.pCommandBuffers = &ctx->cmdBuf;
-		ok = vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) == VK_SUCCESS &&
-		     vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+		{
+			std::lock_guard<std::mutex> lk(ctx->queueMtx);
+			ok = vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) == VK_SUCCESS;
+		}
+		if (ok) ok = vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
 	}
 	if (!ok)
 	{
@@ -876,7 +881,10 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 	VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &ctx->cmdBuf;
-	if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return 0;
+	{
+		std::lock_guard<std::mutex> lk(ctx->queueMtx);
+		if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return 0;
+	}
 	if (vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
 
 	const double t1 = NowMs();
@@ -1134,7 +1142,10 @@ VMX_ERR VMX_VulkanDecodeToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx
 	VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &ctx->cmdBuf;
-	if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return VMX_ERR_UNKNOWN;
+	{
+		std::lock_guard<std::mutex> lk(ctx->queueMtx);
+		if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return VMX_ERR_UNKNOWN;
+	}
 	if (vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return VMX_ERR_UNKNOWN;
 
 	const double t2 = NowMs();
@@ -1177,6 +1188,675 @@ bool VMX_VulkanCopyBufferSync(VMX_VulkanContext* ctx, VkBuffer src, VkBuffer dst
 	VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &ctx->cmdBuf;
-	if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return false;
+	{
+		std::lock_guard<std::mutex> lk(ctx->queueMtx);
+		if (vkQueueSubmit(ctx->queue, 1, &si, ctx->fence) != VK_SUCCESS) return false;
+	}
 	return vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+}
+
+// ===========================================================================
+// Multi-slot asynchronous pipelined encode ring
+// ===========================================================================
+
+struct RingSlot {
+	GpuBuf srcDevBuf;
+	GpuBuf srcHostBuf;
+	GpuBuf hdrDevBuf;
+	GpuBuf acDevBuf;
+	GpuBuf cursorDevBuf;
+	GpuBuf cursorHostBuf;
+	GpuBuf workDevBuf;
+	GpuBuf outHostBuf;
+	GpuBuf lensHostBuf;
+	GpuBuf encUboBuf;
+	GpuBuf entUboBuf;
+	VkDescriptorSet encDescSet = VK_NULL_HANDLE;
+	VkDescriptorSet entDescSet = VK_NULL_HANDLE;
+	VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	VkQueryPool tsPool = VK_NULL_HANDLE;
+	VkBuffer boundSrcBuf = VK_NULL_HANDLE;
+	int lastQuality = -1;
+	int lastColorSpace = -1;
+	int lastDcShift = -1;
+	uint32_t lastStridePixels = 0;
+	int submittedQuality = 80;
+	int submittedDcShift = 0;
+	bool inFlight = false;
+	bool usedHostStaging = false;
+	bool workNeedsZero = true;
+	double submitT0 = 0.0;
+};
+
+struct VMX_VulkanEncodeRing {
+	VMX_VulkanContext* ctx = nullptr;
+	int width = 0;
+	int height = 0;
+	int alignedHeight = 0;
+	int colorSpace = 0;
+	bool hasAlpha = false;
+	bool hasHostStaging = false;
+	int planes = 3;
+	uint32_t sliceCount = 0;
+	uint32_t groupsX = 0;
+	uint32_t groupsY = 0;
+	uint32_t dcSliceWords = 0;
+	uint32_t acSliceWords = 0;
+	size_t imgBytes = 0;
+	VMX_HYBRID_PLANE layout[4] = {};
+	uint32_t hdrBase[4] = {};
+	uint32_t acBase[4] = {};
+
+	VkCommandPool cmdPool = VK_NULL_HANDLE;
+	VkDescriptorPool descPool = VK_NULL_HANDLE;
+	std::vector<RingSlot> slots;
+
+	// Host copies of one slot's compact blocks for the CPU entropy fallback. Created on the first overflow.
+	VkDeviceSize hdrBytes = 0;
+	VkDeviceSize acBytes = 0;
+	GpuBuf fbHdrHost;
+	GpuBuf fbAcHost;
+};
+
+static void UpdateSlotSrcDescriptor(VkDevice dev, RingSlot& s, VkBuffer srcBuf)
+{
+	if (s.boundSrcBuf == srcBuf) return;
+	VkDescriptorBufferInfo bi{ srcBuf, 0, VK_WHOLE_SIZE };
+	VkWriteDescriptorSet wd{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	wd.dstSet = s.encDescSet;
+	wd.dstBinding = 0;
+	wd.descriptorCount = 1;
+	wd.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	wd.pBufferInfo = &bi;
+	vkUpdateDescriptorSets(dev, 1, &wd, 0, nullptr);
+	s.boundSrcBuf = srcBuf;
+}
+
+static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int slotIndex,
+                                   VkBuffer srcBuf, uint32_t stridePixels, bool copyFromHost)
+{
+	RingSlot& s = ring->slots[slotIndex];
+	if (s.inFlight) return false;
+
+	VMX_HYBRID_QUANT_PARAMS qp{};
+	if (VMX_GetHybridQuantParams(vmx, &qp) != VMX_ERR_OK) return false;
+	if (qp.width != ring->width || qp.height != ring->height) return false;
+
+	const double t0 = NowMs();
+
+	if (qp.quality != s.lastQuality || qp.colorSpace != s.lastColorSpace || qp.dcShift != s.lastDcShift ||
+	    stridePixels != s.lastStridePixels)
+	{
+		EncodeParamsUBO ubo{};
+		ubo.Width = static_cast<uint32_t>(qp.width);
+		ubo.Height = static_cast<uint32_t>(qp.height);
+		ubo.AlignedHeight = static_cast<uint32_t>(qp.alignedHeight);
+		ubo.StridePixels = stridePixels;
+		ubo.SliceCount = ring->sliceCount;
+		ubo.ColorSpace = static_cast<uint32_t>(qp.colorSpace);
+		ubo.DcShift = static_cast<uint32_t>(qp.dcShift);
+		ubo.HasAlpha = ring->hasAlpha ? 1u : 0u;
+		for (int p = 0; p < ring->planes; p++)
+		{
+			ubo.PlaneBlockCols[p] = ring->layout[p].blockCols;
+			ubo.PlaneHdrBase[p] = ring->hdrBase[p];
+			ubo.PlaneAcBase[p] = ring->acBase[p];
+			ubo.PlaneSliceAcStride[p] = ring->layout[p].sliceAcWordStride;
+		}
+		memcpy(ubo.Corr, qp.corr, sizeof(ubo.Corr));
+		memcpy(ubo.Recip, qp.recip, sizeof(ubo.Recip));
+		memcpy(ubo.Scale, qp.scale, sizeof(ubo.Scale));
+		memcpy(s.encUboBuf.mapped, &ubo, sizeof(ubo));
+		s.lastQuality = qp.quality;
+		s.lastColorSpace = qp.colorSpace;
+		s.lastDcShift = qp.dcShift;
+		s.lastStridePixels = stridePixels;
+	}
+
+	UpdateSlotSrcDescriptor(ring->ctx->device, s, srcBuf);
+	static_cast<uint32_t*>(s.lensHostBuf.mapped)[2u * ring->sliceCount] = 0u;
+
+	vkResetFences(ring->ctx->device, 1, &s.fence);
+	vkResetCommandBuffer(s.cmdBuf, 0);
+	VkCommandBufferBeginInfo cbbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(s.cmdBuf, &cbbi);
+
+	if (copyFromHost)
+	{
+		VkBufferCopy copy{ 0, 0, ring->imgBytes };
+		vkCmdCopyBuffer(s.cmdBuf, s.srcHostBuf.buf, s.srcDevBuf.buf, 1, &copy);
+	}
+	vkCmdFillBuffer(s.cmdBuf, s.cursorDevBuf.buf, 0, s.cursorDevBuf.size, 0);
+	if (s.workNeedsZero)
+	{
+		vkCmdFillBuffer(s.cmdBuf, s.workDevBuf.buf, 0, VK_WHOLE_SIZE, 0);
+		s.workNeedsZero = false;
+	}
+
+	VkMemoryBarrier mbFill{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbFill.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mbFill.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	                     0, 1, &mbFill, 0, nullptr, 0, nullptr);
+
+	const bool ts = s.tsPool != VK_NULL_HANDLE;
+	if (ts)
+	{
+		vkCmdResetQueryPool(s.cmdBuf, s.tsPool, 0, kTsCount);
+		vkCmdWriteTimestamp(s.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, s.tsPool, 0);
+	}
+	vkCmdBindPipeline(s.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ring->ctx->encPipeline);
+	vkCmdBindDescriptorSets(s.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ring->ctx->encPipeLayout, 0, 1, &s.encDescSet, 0, nullptr);
+	vkCmdDispatch(s.cmdBuf, ring->groupsX, ring->groupsY, 1);
+	if (ts) vkCmdWriteTimestamp(s.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, s.tsPool, 1);
+
+	VkMemoryBarrier mbEnt{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbEnt.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	mbEnt.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	                     0, 1, &mbEnt, 0, nullptr, 0, nullptr);
+	vkCmdBindPipeline(s.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ring->ctx->entPipeline);
+	vkCmdBindDescriptorSets(s.cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, ring->ctx->entPipeLayout, 0, 1, &s.entDescSet, 0, nullptr);
+	vkCmdDispatch(s.cmdBuf, ring->sliceCount, 1, 1);
+	if (ts) vkCmdWriteTimestamp(s.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, s.tsPool, 2);
+
+	VkMemoryBarrier mbPost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbPost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	mbPost.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+	                     0, 1, &mbPost, 0, nullptr, 0, nullptr);
+	VkBufferCopy curCopy{ 0, 0, s.cursorDevBuf.size };
+	vkCmdCopyBuffer(s.cmdBuf, s.cursorDevBuf.buf, s.cursorHostBuf.buf, 1, &curCopy);
+	VkMemoryBarrier mbHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mbHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+	                     0, 1, &mbHost, 0, nullptr, 0, nullptr);
+	vkEndCommandBuffer(s.cmdBuf);
+
+	VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &s.cmdBuf;
+	VkResult sr = VK_SUCCESS;
+	{
+		std::lock_guard<std::mutex> lk(ring->ctx->queueMtx);
+		sr = vkQueueSubmit(ring->ctx->queue, 1, &si, s.fence);
+	}
+	if (sr != VK_SUCCESS)
+	{
+		s.workNeedsZero = true;
+		return false;
+	}
+	s.inFlight = true;
+	s.usedHostStaging = copyFromHost;
+	s.submittedQuality = qp.quality;
+	s.submittedDcShift = qp.dcShift;
+	s.submitT0 = t0;
+	return true;
+}
+
+VMX_VulkanEncodeRing* VMX_VulkanCreateEncodeRing(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                                 bool hasAlpha, int depth, bool enableHostStaging)
+{
+	if (!ctx || !vmx || !VMX_VulkanGetGpuEntropy(ctx)) return nullptr;
+	if (depth < 1) depth = 1;
+	if (depth > 8) depth = 8;
+
+	VMX_HYBRID_QUANT_PARAMS qp{};
+	if (VMX_GetHybridQuantParams(vmx, &qp) != VMX_ERR_OK) return nullptr;
+	if (qp.width <= 0 || qp.height <= 0 || (qp.width % 16) != 0) return nullptr;
+
+	int planes = hasAlpha ? 4 : 3;
+	VMX_HYBRID_PLANE lay[4] = {};
+	if (VMX_GetHybridLayout(vmx, planes, lay) != VMX_ERR_OK) return nullptr;
+	uint32_t dcCap = 0, acCap = 0;
+	if (VMX_GetSliceStreamCapacity(vmx, &dcCap, &acCap) != VMX_ERR_OK || dcCap < 4u || acCap < 4u) return nullptr;
+
+	auto* ring = new VMX_VulkanEncodeRing();
+	ring->ctx = ctx;
+	ring->width = qp.width;
+	ring->height = qp.height;
+	ring->alignedHeight = qp.alignedHeight;
+	ring->colorSpace = qp.colorSpace;
+	ring->hasAlpha = hasAlpha;
+	ring->hasHostStaging = enableHostStaging;
+	ring->planes = planes;
+	ring->sliceCount = static_cast<uint32_t>(qp.sliceCount);
+	ring->groupsX = lay[1].blockCols;
+	ring->groupsY = static_cast<uint32_t>(qp.alignedHeight >> 3);
+	ring->dcSliceWords = dcCap / 4u;
+	ring->acSliceWords = acCap / 4u;
+	ring->imgBytes = static_cast<size_t>(qp.width) * static_cast<size_t>(qp.height) * 4u;
+
+	uint32_t totalHdr = 0, totalAc = 0;
+	for (int p = 0; p < planes; p++)
+	{
+		ring->layout[p] = lay[p];
+		ring->hdrBase[p] = totalHdr;
+		ring->acBase[p] = totalAc;
+		totalHdr += lay[p].totalBlocks;
+		totalAc += lay[p].totalAcWords;
+	}
+
+	VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+	cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	cpci.queueFamilyIndex = ctx->queueFamily;
+	if (vkCreateCommandPool(ctx->device, &cpci, nullptr, &ring->cmdPool) != VK_SUCCESS)
+	{
+		VMX_VulkanDestroyEncodeRing(ring);
+		return nullptr;
+	}
+
+	VkDescriptorPoolSize dps[2] = {
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(depth) * 12u },
+		{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(depth) * 4u },
+	};
+	VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	dpci.maxSets = static_cast<uint32_t>(depth) * 2u;
+	dpci.poolSizeCount = 2;
+	dpci.pPoolSizes = dps;
+	if (vkCreateDescriptorPool(ctx->device, &dpci, nullptr, &ring->descPool) != VK_SUCCESS)
+	{
+		VMX_VulkanDestroyEncodeRing(ring);
+		return nullptr;
+	}
+
+	EntropyParamsUBO entUboVal{};
+	entUboVal.SliceCount = ring->sliceCount;
+	entUboVal.PlaneCount = static_cast<uint32_t>(planes);
+	entUboVal.DcSliceWords = ring->dcSliceWords;
+	entUboVal.AcSliceWords = ring->acSliceWords;
+	entUboVal.DcBase = 0;
+	entUboVal.AcBase = ring->sliceCount * ring->dcSliceWords;
+	for (int p = 0; p < planes; p++)
+	{
+		entUboVal.PlaneBlockCols[p] = ring->layout[p].blockCols;
+		entUboVal.PlaneHdrBase[p] = ring->hdrBase[p];
+		entUboVal.PlaneAcBase[p] = ring->acBase[p];
+	}
+
+	const VkDeviceSize hdrBytes = static_cast<VkDeviceSize>(totalHdr) * sizeof(VMX_HYBRID_BLOCK_HDR);
+	const VkDeviceSize acBytes = (totalAc > 0 ? static_cast<VkDeviceSize>(totalAc) : 1u) * sizeof(uint32_t);
+	const VkDeviceSize curBytes = (4u * ring->sliceCount + 1u) * sizeof(uint32_t);
+	ring->hdrBytes = hdrBytes;
+	ring->acBytes = acBytes;
+	const VkDeviceSize streamBytes = static_cast<VkDeviceSize>(ring->sliceCount) * (ring->dcSliceWords + ring->acSliceWords) * 4u;
+	const VkDeviceSize lensBytes = (2u * ring->sliceCount + 1u) * sizeof(uint32_t);
+
+	ring->slots.resize(depth);
+	for (int i = 0; i < depth; i++)
+	{
+		RingSlot& s = ring->slots[i];
+		if (enableHostStaging)
+		{
+			if (!AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
+			              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.srcDevBuf) ||
+			    !AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
+			              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			              0, true, s.srcHostBuf))
+			{
+				VMX_VulkanDestroyEncodeRing(ring);
+				return nullptr;
+			}
+		}
+		// TRANSFER_SRC: the CPU entropy fallback in VMX_VulkanEncodeRingWait reads these back.
+		if (!AllocBuf(ctx->physDev, ctx->device, hdrBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.hdrDevBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, acBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.acDevBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, curBytes,
+		              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+		              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.cursorDevBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, curBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true, s.cursorHostBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, streamBytes,
+		              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.workDevBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, streamBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true, s.outHostBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, lensBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true, s.lensHostBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, sizeof(EncodeParamsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+		              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		              0, true, s.encUboBuf) ||
+		    !AllocBuf(ctx->physDev, ctx->device, sizeof(EntropyParamsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+		              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		              0, true, s.entUboBuf))
+		{
+			VMX_VulkanDestroyEncodeRing(ring);
+			return nullptr;
+		}
+		memcpy(s.entUboBuf.mapped, &entUboVal, sizeof(entUboVal));
+
+		VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		dsai.descriptorPool = ring->descPool;
+		dsai.descriptorSetCount = 1;
+		dsai.pSetLayouts = &ctx->encDsl;
+		if (vkAllocateDescriptorSets(ctx->device, &dsai, &s.encDescSet) != VK_SUCCESS)
+		{
+			VMX_VulkanDestroyEncodeRing(ring);
+			return nullptr;
+		}
+		dsai.pSetLayouts = &ctx->entDsl;
+		if (vkAllocateDescriptorSets(ctx->device, &dsai, &s.entDescSet) != VK_SUCCESS)
+		{
+			VMX_VulkanDestroyEncodeRing(ring);
+			return nullptr;
+		}
+
+		// Pre-bind encDescSet bindings 1..4 (binding 0 bound on submit / srcDevBuf)
+		VkDescriptorBufferInfo ebi[4] = {
+			{ s.hdrDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.acDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.cursorDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.encUboBuf.buf, 0, sizeof(EncodeParamsUBO) },
+		};
+		VkWriteDescriptorSet ewd[4] = {};
+		for (int k = 0; k < 4; k++)
+		{
+			ewd[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			ewd[k].dstSet = s.encDescSet;
+			ewd[k].dstBinding = static_cast<uint32_t>(k + 1);
+			ewd[k].descriptorCount = 1;
+			ewd[k].descriptorType = (k < 3) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			ewd[k].pBufferInfo = &ebi[k];
+		}
+		vkUpdateDescriptorSets(ctx->device, 4, ewd, 0, nullptr);
+		if (enableHostStaging) UpdateSlotSrcDescriptor(ctx->device, s, s.srcDevBuf.buf);
+
+		// Pre-bind entDescSet bindings 0..5
+		VkDescriptorBufferInfo tbi[6] = {
+			{ s.hdrDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.acDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.workDevBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.outHostBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.lensHostBuf.buf, 0, VK_WHOLE_SIZE },
+			{ s.entUboBuf.buf, 0, sizeof(EntropyParamsUBO) },
+		};
+		VkWriteDescriptorSet twd[6] = {};
+		for (int k = 0; k < 6; k++)
+		{
+			twd[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			twd[k].dstSet = s.entDescSet;
+			twd[k].dstBinding = static_cast<uint32_t>(k);
+			twd[k].descriptorCount = 1;
+			twd[k].descriptorType = (k < 5) ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			twd[k].pBufferInfo = &tbi[k];
+		}
+		vkUpdateDescriptorSets(ctx->device, 6, twd, 0, nullptr);
+
+		VkCommandBufferAllocateInfo cbai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+		cbai.commandPool = ring->cmdPool;
+		cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cbai.commandBufferCount = 1;
+		if (vkAllocateCommandBuffers(ctx->device, &cbai, &s.cmdBuf) != VK_SUCCESS)
+		{
+			VMX_VulkanDestroyEncodeRing(ring);
+			return nullptr;
+		}
+		VkFenceCreateInfo fci{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+		if (vkCreateFence(ctx->device, &fci, nullptr, &s.fence) != VK_SUCCESS)
+		{
+			VMX_VulkanDestroyEncodeRing(ring);
+			return nullptr;
+		}
+		if (ctx->tsPool != VK_NULL_HANDLE)
+		{
+			VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+			qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			qpci.queryCount = kTsCount;
+			if (vkCreateQueryPool(ctx->device, &qpci, nullptr, &s.tsPool) != VK_SUCCESS) s.tsPool = VK_NULL_HANDLE;
+		}
+	}
+	return ring;
+}
+
+void VMX_VulkanDestroyEncodeRing(VMX_VulkanEncodeRing* ring)
+{
+	if (!ring) return;
+	VkDevice dev = ring->ctx ? ring->ctx->device : VK_NULL_HANDLE;
+	if (dev)
+	{
+		for (auto& s : ring->slots)
+		{
+			if (s.inFlight && s.fence) vkWaitForFences(dev, 1, &s.fence, VK_TRUE, UINT64_MAX);
+			if (s.tsPool) vkDestroyQueryPool(dev, s.tsPool, nullptr);
+			if (s.fence) vkDestroyFence(dev, s.fence, nullptr);
+			FreeBuf(dev, s.srcDevBuf);
+			FreeBuf(dev, s.srcHostBuf);
+			FreeBuf(dev, s.hdrDevBuf);
+			FreeBuf(dev, s.acDevBuf);
+			FreeBuf(dev, s.cursorDevBuf);
+			FreeBuf(dev, s.cursorHostBuf);
+			FreeBuf(dev, s.workDevBuf);
+			FreeBuf(dev, s.outHostBuf);
+			FreeBuf(dev, s.lensHostBuf);
+			FreeBuf(dev, s.encUboBuf);
+			FreeBuf(dev, s.entUboBuf);
+		}
+		FreeBuf(dev, ring->fbHdrHost);
+		FreeBuf(dev, ring->fbAcHost);
+		if (ring->descPool) vkDestroyDescriptorPool(dev, ring->descPool, nullptr);
+		if (ring->cmdPool) vkDestroyCommandPool(dev, ring->cmdPool, nullptr);
+	}
+	delete ring;
+}
+
+int VMX_VulkanEncodeRingDepth(const VMX_VulkanEncodeRing* ring)
+{
+	return ring ? static_cast<int>(ring->slots.size()) : 0;
+}
+
+BYTE* VMX_VulkanEncodeRingMapHostInput(VMX_VulkanEncodeRing* ring, int slotIndex)
+{
+	if (!ring || !ring->hasHostStaging || slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size()))
+		return nullptr;
+	if (ring->slots[slotIndex].inFlight) return nullptr;
+	return static_cast<BYTE*>(ring->slots[slotIndex].srcHostBuf.mapped);
+}
+
+bool VMX_VulkanEncodeRingSubmitDeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                            int slotIndex, VkBuffer srcBgraDeviceBuf,
+                                            uint32_t stridePixels)
+{
+	if (!ring || !vmx || !srcBgraDeviceBuf || stridePixels < static_cast<uint32_t>(ring->width)) return false;
+	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return false;
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcBgraDeviceBuf, stridePixels, false);
+}
+
+bool VMX_VulkanEncodeRingSubmitHost(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                    int slotIndex, const BYTE* srcHostPixels,
+                                    uint32_t strideBytes)
+{
+	if (!ring || !vmx || !ring->hasHostStaging) return false;
+	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return false;
+	RingSlot& s = ring->slots[slotIndex];
+	if (s.inFlight) return false;
+
+	const uint32_t rowBytes = static_cast<uint32_t>(ring->width) * 4u;
+	if (srcHostPixels != nullptr)
+	{
+		if (strideBytes == 0 || strideBytes == rowBytes)
+		{
+			memcpy(s.srcHostBuf.mapped, srcHostPixels, ring->imgBytes);
+		}
+		else
+		{
+			if (strideBytes < rowBytes) return false;
+			BYTE* dst = static_cast<BYTE*>(s.srcHostBuf.mapped);
+			for (int y = 0; y < ring->height; y++)
+				memcpy(dst + static_cast<size_t>(y) * rowBytes, srcHostPixels + static_cast<size_t>(y) * strideBytes, rowBytes);
+		}
+	}
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, s.srcDevBuf.buf, static_cast<uint32_t>(ring->width), true);
+}
+
+// Reads this slot's compact blocks (written by the encode pass, left untouched by the entropy pass)
+// into host memory. Used by the CPU entropy fallback when a GPU-coded stream did not fit. It needs
+// only this slot's own buffers and command buffer, so it never touches the shared context state:
+// no VMX_VulkanPrepare, no device-wide wait, no toggling of the context's entropy mode, and no
+// re-read of the caller's source buffer.
+static bool RingReadbackCompactBlocks(VMX_VulkanEncodeRing* ring, RingSlot& s)
+{
+	VMX_VulkanContext* ctx = ring->ctx;
+	const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	if (!ring->fbHdrHost.buf &&
+	    !AllocBuf(ctx->physDev, ctx->device, ring->hdrBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, need,
+	              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true, ring->fbHdrHost))
+		return false;
+	if (!ring->fbAcHost.buf &&
+	    !AllocBuf(ctx->physDev, ctx->device, ring->acBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, need,
+	              VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true, ring->fbAcHost))
+		return false;
+
+	vkResetFences(ctx->device, 1, &s.fence);
+	vkResetCommandBuffer(s.cmdBuf, 0);
+	VkCommandBufferBeginInfo cbbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(s.cmdBuf, &cbbi);
+	VkMemoryBarrier mbRead{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbRead.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	mbRead.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     0, 1, &mbRead, 0, nullptr, 0, nullptr);
+	VkBufferCopy hdrCopy{ 0, 0, ring->hdrBytes };
+	vkCmdCopyBuffer(s.cmdBuf, s.hdrDevBuf.buf, ring->fbHdrHost.buf, 1, &hdrCopy);
+	VkBufferCopy acCopy{ 0, 0, ring->acBytes };
+	vkCmdCopyBuffer(s.cmdBuf, s.acDevBuf.buf, ring->fbAcHost.buf, 1, &acCopy);
+	VkMemoryBarrier mbHost{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	mbHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mbHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(s.cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+	                     0, 1, &mbHost, 0, nullptr, 0, nullptr);
+	vkEndCommandBuffer(s.cmdBuf);
+
+	VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &s.cmdBuf;
+	{
+		std::lock_guard<std::mutex> lk(ctx->queueMtx);
+		if (vkQueueSubmit(ctx->queue, 1, &si, s.fence) != VK_SUCCESS) return false;
+	}
+	return vkWaitForFences(ctx->device, 1, &s.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+}
+
+int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int slotIndex,
+                             BYTE* dstBitstream, int maxBitstreamLen,
+                             bool* outNonOpaque, VMX_VulkanTiming* outTiming)
+{
+	if (!ring || !vmx || !dstBitstream || maxBitstreamLen <= 0) return 0;
+	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return 0;
+	RingSlot& s = ring->slots[slotIndex];
+	if (!s.inFlight) return 0;
+
+	if (vkWaitForFences(ring->ctx->device, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+	{
+		s.inFlight = false;
+		s.workNeedsZero = true;
+		return 0;
+	}
+	s.inFlight = false;
+	const double t1 = NowMs();
+
+	const uint32_t* cursors = static_cast<const uint32_t*>(s.cursorHostBuf.mapped);
+	if (outNonOpaque) *outNonOpaque = (cursors[4u * ring->sliceCount] != 0u);
+
+	const uint32_t* lens = static_cast<const uint32_t*>(s.lensHostBuf.mapped);
+
+	// The stream is framed with the quality and DC shift this slot was submitted with, so its header
+	// matches what the GPU quantized with. Whatever the caller has set on the instance is put back
+	// afterwards, and the bitrate step is then applied to that value (see finishFrame).
+	const int callerQuality = VMX_GetQuality(vmx);
+	int frameMin = 0, frameMax = 0, minQuality = 0, callerDcShift = 0;
+	VMX_GetEncodingParameters(vmx, &frameMin, &frameMax, &minQuality, &callerDcShift);
+	VMX_SetQuality(vmx, s.submittedQuality);
+	VMX_SetEncodingParameters(vmx, frameMin, frameMax, minQuality, s.submittedDcShift);
+	auto finishFrame = [&](int bytes) {
+		VMX_SetQuality(vmx, callerQuality);
+		VMX_SetEncodingParameters(vmx, frameMin, frameMax, minQuality, callerDcShift);
+		// VMX_SaveTo and VMX_SaveFromSliceStreams adjusted the quality the frame was written with; the
+		// instance's own quality follows the frames in completion order instead, as VMX_SaveTo does.
+		VMX_AdjustBitrate(vmx, bytes);
+	};
+
+	if (lens[2u * ring->sliceCount] != 0u)
+	{
+		// Rare slice stream overflow: work buffer may contain nonzero residue; zero it on next submit.
+		s.workNeedsZero = true;
+		int fbBytes = 0;
+		if (s.usedHostStaging && s.srcHostBuf.mapped)
+		{
+			VMX_ERR err = ring->hasAlpha
+				? VMX_EncodeBGRA(vmx, static_cast<BYTE*>(s.srcHostBuf.mapped), ring->width * 4, 0)
+				: VMX_EncodeBGRX(vmx, static_cast<BYTE*>(s.srcHostBuf.mapped), ring->width * 4, 0);
+			if (err == VMX_ERR_OK) fbBytes = VMX_SaveTo(vmx, dstBitstream, maxBitstreamLen);
+		}
+		else if (RingReadbackCompactBlocks(ring, s))
+		{
+			// Same CPU entropy path as the context's synchronous encode, fed from this slot's own blocks.
+			VMX_HYBRID_PLANE hp[4] = {};
+			auto* baseHdr = static_cast<VMX_HYBRID_BLOCK_HDR*>(ring->fbHdrHost.mapped);
+			auto* baseAc = static_cast<uint32_t*>(ring->fbAcHost.mapped);
+			for (int p = 0; p < ring->planes; p++)
+			{
+				hp[p] = ring->layout[p];
+				hp[p].blocks = baseHdr + ring->hdrBase[p];
+				hp[p].acWords = baseAc + ring->acBase[p];
+			}
+			if (VMX_EncodeFromCompactBlocks(vmx, hp, ring->planes, 0) == VMX_ERR_OK)
+				fbBytes = VMX_SaveTo(vmx, dstBitstream, maxBitstreamLen);
+		}
+		finishFrame(fbBytes);
+		const double t2 = NowMs();
+		if (outTiming)
+		{
+			outTiming->gpuSubmitWaitMs = t1 - s.submitT0;
+			outTiming->cpuEntropyMs = t2 - t1;
+			outTiming->totalMs = t2 - s.submitT0;
+			outTiming->compactReadOrWriteBytes = 0;
+			outTiming->gpuEntropy = false;
+			outTiming->gpuShaderMs = -1.0;
+			outTiming->gpuEntropyShaderMs = -1.0;
+		}
+		return fbBytes;
+	}
+
+	const BYTE* out = static_cast<const BYTE*>(s.outHostBuf.mapped);
+	const size_t dcStride = static_cast<size_t>(ring->dcSliceWords) * 4u;
+	const size_t acStride = static_cast<size_t>(ring->acSliceWords) * 4u;
+	size_t readBytes = 0;
+	for (uint32_t i = 0; i < 2u * ring->sliceCount; i++) readBytes += lens[i];
+
+	int encodedBytes = VMX_SaveFromSliceStreams(vmx, ring->planes, 0, out, dcStride,
+	                                            out + static_cast<size_t>(ring->sliceCount) * dcStride, acStride,
+	                                            lens, dstBitstream, maxBitstreamLen);
+	finishFrame(encodedBytes);
+	const double t2 = NowMs();
+	if (outTiming)
+	{
+		uint64_t tsv[kTsCount] = {};
+		const bool ts = s.tsPool != VK_NULL_HANDLE;
+		if (ts)
+		{
+			if (vkGetQueryPoolResults(ring->ctx->device, s.tsPool, 0, 3u, 3u * sizeof(uint64_t), tsv, sizeof(uint64_t),
+			                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
+				tsv[0] = tsv[1] = tsv[2] = 0;
+		}
+		outTiming->gpuSubmitWaitMs = t1 - s.submitT0;
+		outTiming->cpuEntropyMs = t2 - t1;
+		outTiming->totalMs = t2 - s.submitT0;
+		outTiming->compactReadOrWriteBytes = readBytes;
+		outTiming->gpuEntropy = true;
+		outTiming->gpuShaderMs = ts ? TsMs(ring->ctx, tsv[0], tsv[1]) : -1.0;
+		outTiming->gpuEntropyShaderMs = ts ? TsMs(ring->ctx, tsv[1], tsv[2]) : -1.0;
+	}
+	return encodedBytes;
 }

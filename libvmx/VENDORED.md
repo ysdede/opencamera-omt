@@ -1,19 +1,20 @@
 # Vendored libvmx
 
 `src/` and `vulkan/` come from ysdede/libvmx
-commit 0664933 on master (libvmx PRs #36, #37 and #38 merged: NEON/AVX2 work,
+commit 9d6c89c on master (libvmx PRs #36, #37 and #38: NEON/AVX2 work,
 GPU DCT, GPU entropy coding with the zero-run fix for rows of 4096+ pixels,
-single-read input, and CPU entropy on GPUs without 256-thread workgroups).
+single-read input, and CPU entropy on GPUs without 256-thread workgroups;
+#39: the SaveTo negative-slice-length fix; #41: the asynchronous
+`VMX_VulkanEncodeRing` API, which the app does not use yet).
 
 Local changes on top of that commit:
 
 - `src/vmxcodec.cpp`: the app's encoder thread cap (`VMX_AvailableCpuCount`,
   from ee94099) is re-applied before `CreateTasks`, so the encoder never
   starts more workers than the CPUs this process may run on.
-- `src/vmxcodec.cpp`: `CHECKBUFF_SAVE` keeps the app's stricter form that
-  also refuses a write smaller than 4 bytes. Upstream's form lets a negative
-  slice length through (len + 4 == 0) and memcpy then gets (size_t)-4;
-  qa/vmx-saveto-contract.cpp C2 catches it under ASan.
+- `src/vmxcodec.cpp`: `CHECKBUFF_SAVE` is the same check as upstream (#39,
+  which came from this app's copy) and keeps the app's longer comment.
+  qa/vmx-saveto-contract.cpp C2 covers it under ASan.
 - `src/thread_tasks.h`: the app's copy (same code as upstream, longer comments)
   with build tag `vmx-thread-task-predicate-wait-p0-13-gpustack`.
 - `src/vmxcodec_common.h`: build tag `vmx-aligned-stride-ownership-p0-13-gpustack`

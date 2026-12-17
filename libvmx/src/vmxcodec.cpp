@@ -1461,7 +1461,7 @@ VMX_API VMX_ERR VMX_DecodeBGRX(VMX_INSTANCE* instance, BYTE* dst, int stride)
 	return VMX_ERR_OK;
 }
 
-void VMX_AdjustBitrate(VMX_INSTANCE* instance, int prevFrameLength)
+VMX_API void VMX_AdjustBitrate(VMX_INSTANCE* instance, int prevFrameLength)
 {
 	if (!prevFrameLength) return;
 
