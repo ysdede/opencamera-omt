@@ -3523,24 +3523,18 @@ static inline void VMX_ConvertBGRABlock(__m128i* mInput, BYTE* pY, BYTE* pU, BYT
 }
 
 //Converts a line of 16 pixels into UYVY output
-static inline int VMX_ConvertBGRXBlockUYVYConditional(__m128i* mInput, __m128i* mInputPrev, BYTE* pDst, const ByteBGRXVec cY, const ByteBGRXVec cU, const ByteBGRXVec cV)
+static inline int VMX_ConvertBGRXBlockUYVYConditional(const BYTE* pIn, const BYTE* pInPrev, BYTE* pDst, const ByteBGRXVec cY, const ByteBGRXVec cU, const ByteBGRXVec cV)
 {
-	//Input = BGRA,BGRA,BGRA,BGRA x 4
-	__m128i m1 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m2 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m3 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m4 = _mm_loadu_si128(mInput);
+	//Input = BGRA,BGRA,BGRA,BGRA x 4. The rows are only byte aligned, so they are never typed as __m128i*.
+	__m128i m1 = _mm_loadu_si128((const __m128i*)(pIn));
+	__m128i m2 = _mm_loadu_si128((const __m128i*)(pIn + 16));
+	__m128i m3 = _mm_loadu_si128((const __m128i*)(pIn + 32));
+	__m128i m4 = _mm_loadu_si128((const __m128i*)(pIn + 48));
 
-	__m128i m1p = _mm_loadu_si128(mInputPrev);
-	mInputPrev++;
-	__m128i m2p = _mm_loadu_si128(mInputPrev);
-	mInputPrev++;
-	__m128i m3p = _mm_loadu_si128(mInputPrev);
-	mInputPrev++;
-	__m128i m4p = _mm_loadu_si128(mInputPrev);
+	__m128i m1p = _mm_loadu_si128((const __m128i*)(pInPrev));
+	__m128i m2p = _mm_loadu_si128((const __m128i*)(pInPrev + 16));
+	__m128i m3p = _mm_loadu_si128((const __m128i*)(pInPrev + 32));
+	__m128i m4p = _mm_loadu_si128((const __m128i*)(pInPrev + 48));
 
 	__m128i cmp1 = _mm_xor_si128(m1, m1p);
 	__m128i cmp2 = _mm_xor_si128(m2, m2p);
@@ -3583,16 +3577,13 @@ static inline int VMX_ConvertBGRXBlockUYVYConditional(__m128i* mInput, __m128i* 
 }
 
 //Converts a line of 16 pixels into UYVY output
-static inline void VMX_ConvertBGRXBlockUYVY(__m128i* mInput, BYTE * pDst, const ByteBGRXVec cY, const ByteBGRXVec cU, const ByteBGRXVec cV)
+static inline void VMX_ConvertBGRXBlockUYVY(const BYTE* pIn, BYTE * pDst, const ByteBGRXVec cY, const ByteBGRXVec cU, const ByteBGRXVec cV)
 {
-	//Input = BGRA,BGRA,BGRA,BGRA x 4
-	__m128i m1 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m2 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m3 = _mm_loadu_si128(mInput);
-	mInput++;
-	__m128i m4 = _mm_loadu_si128(mInput);
+	//Input = BGRA,BGRA,BGRA,BGRA x 4. The rows are only byte aligned, so they are never typed as __m128i*.
+	__m128i m1 = _mm_loadu_si128((const __m128i*)(pIn));
+	__m128i m2 = _mm_loadu_si128((const __m128i*)(pIn + 16));
+	__m128i m3 = _mm_loadu_si128((const __m128i*)(pIn + 32));
+	__m128i m4 = _mm_loadu_si128((const __m128i*)(pIn + 48));
 
 	__m128i y1 = VMX_ConvertRGBVecY(m1, m2, *((__m128i*) & cY));
 	__m128i u1 = VMX_ConvertRGBVecUV(m1, m2, *((__m128i*) & cU));
@@ -3623,15 +3614,15 @@ static inline void VMX_ConvertBGRXBlockUYVY(__m128i* mInput, BYTE * pDst, const 
 }
 int VMX_BGRXToUYVYConditionalInternal_128(BYTE* pSrc, BYTE* pSrcPrev, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec* colorTables)
 {
-	__m128i* mInput = (__m128i*)pSrc;
-	__m128i* mInputPrev = (__m128i*)pSrcPrev;
+	const BYTE* mInput = pSrc;
+	const BYTE* mInputPrev = pSrcPrev;
 
 	int width = sz.width;
 	int height = sz.height;
 	int changed = 0;
 
-	__m128i srcScratch[4]{};
-	__m128i prevScratch[4]{};
+	BYTE srcScratch[64]{};
+	BYTE prevScratch[64]{};
 	BYTE dstScratch[32]{};
 	int truncWidth = (width & ~15);
 	int tailWidth = width - truncWidth;
@@ -3642,8 +3633,8 @@ int VMX_BGRXToUYVYConditionalInternal_128(BYTE* pSrc, BYTE* pSrcPrev, int srcStr
 		for (int x = 0; x < truncWidth; x += 16)
 		{
 			changed += VMX_ConvertBGRXBlockUYVYConditional(mInput, mInputPrev, pDstUYVY, colorTables[0], colorTables[1], colorTables[2]);
-			mInput += 4;
-			mInputPrev += 4;
+			mInput += 64;
+			mInputPrev += 64;
 			pDstUYVY += 32;
 		}
 		if (tailWidth) {
@@ -3657,8 +3648,8 @@ int VMX_BGRXToUYVYConditionalInternal_128(BYTE* pSrc, BYTE* pSrcPrev, int srcStr
 		}
 		pSrc += srcStride;
 		pSrcPrev += srcStride;
-		mInput = (__m128i*)pSrc;
-		mInputPrev = (__m128i*)pSrcPrev;
+		mInput = pSrc;
+		mInputPrev = pSrcPrev;
 
 		pDst += iStride;
 		pDstUYVY = pDst;
@@ -3668,11 +3659,11 @@ int VMX_BGRXToUYVYConditionalInternal_128(BYTE* pSrc, BYTE* pSrcPrev, int srcStr
 }
 void VMX_BGRXToUYVYInternal_128(BYTE* pSrc, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec * colorTables)
 {
-	__m128i* mInput = (__m128i*)pSrc;
+	const BYTE* mInput = pSrc;
 	int width = sz.width;
 	int height = sz.height;
 
-	__m128i srcScratch[4]{};
+	BYTE srcScratch[64]{};
 	BYTE dstScratch[32]{};
 	int truncWidth = (width & ~15);
 	int tailWidth = width - truncWidth;
@@ -3683,7 +3674,7 @@ void VMX_BGRXToUYVYInternal_128(BYTE* pSrc, int srcStride, BYTE* pDst, int iStri
 		for (int x = 0; x < truncWidth; x += 16)
 		{
 			VMX_ConvertBGRXBlockUYVY(mInput, pDstUYVY, colorTables[0], colorTables[1], colorTables[2]);
-			mInput += 4;
+			mInput += 64;
 			pDstUYVY += 32;
 		}
 		if (tailWidth) {
@@ -3692,7 +3683,7 @@ void VMX_BGRXToUYVYInternal_128(BYTE* pSrc, int srcStride, BYTE* pDst, int iStri
 			memcpy(pDstUYVY, dstScratch, tailWidth << 1);
 		}
 		pSrc += srcStride;
-		mInput = (__m128i*)pSrc;
+		mInput = pSrc;
 
 		pDst += iStride;
 		pDstUYVY = pDst;
