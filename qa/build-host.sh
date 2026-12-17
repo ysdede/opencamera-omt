@@ -1721,10 +1721,16 @@ build_tc tc-fixed pass "$ROOT/libvmx/src"
 # launched it is worse than one repeat-run cannot reach.)
 score_run_under tc-fixed-constrained pass tc-fixed taskset -c 0-3
 
+# The prefix is the WHOLE libvmx/src of TC_PREFIX_REV, not two old files dropped into today's tree:
+# since libvmx was re-vendored (master 0664933) the old vmxcodec.cpp no longer builds against the new
+# headers (CreateTasks/ThreadTasks moved), and a prefix that cannot build scores nothing.
 PFTC="$SCRATCH/vmx-prefix-threadcap"; rm -rf "$PFTC"; mkdir -p "$PFTC"
-cp "$ROOT"/libvmx/src/*.cpp "$ROOT"/libvmx/src/*.h "$PFTC"/
-extract_rev_file "$TC_PREFIX_REV" "libvmx/src/vmxcodec.cpp"   "$PFTC/vmxcodec.cpp"   tc-prefix
-extract_rev_file "$TC_PREFIX_REV" "libvmx/src/thread_tasks.h" "$PFTC/thread_tasks.h" tc-prefix
+require_rev "$TC_PREFIX_REV" "libvmx/src for the tc-prefix control"
+TC_PREFIX_FILES=$(git ls-tree --name-only "$TC_PREFIX_REV" libvmx/src/ | grep -E '\.(cpp|h)$')
+[ -n "$TC_PREFIX_FILES" ] || harness_die "no libvmx/src sources at $TC_PREFIX_REV (tc-prefix)"
+for f in $TC_PREFIX_FILES; do
+  extract_rev_file "$TC_PREFIX_REV" "$f" "$PFTC/$(basename "$f")" tc-prefix
+done
 must_grep     "$PFTC/vmxcodec.cpp"   'instance->Tasks = CreateTasks(instance->Threads);' tc-prefix
 must_not_grep "$PFTC/vmxcodec.cpp"   'VMX_AvailableCpuCount'                            tc-prefix
 must_grep     "$PFTC/thread_tasks.h" 'vmx-thread-task-predicate-wait-p0-11'             tc-prefix
