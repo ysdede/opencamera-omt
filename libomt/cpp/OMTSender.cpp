@@ -58,6 +58,7 @@ inline const char* codecName(int codec) {
     if (codec == Codec::UYVY) return "UYVY";
     if (codec == Codec::YUY2) return "YUY2";
     if (codec == Codec::NV12) return "NV12";
+    if (codec == Codec::NV21) return "NV21";
     return "unknown";
 }
 } // namespace
@@ -442,7 +443,8 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
         case Codec::YUY2:
             err = VMX_EncodeYUY2(vmxInstance_, data, frame.stride, interlaced);
             break;
-        case 0x3231564E:  // NV12
+        case Codec::NV12:
+        case Codec::NV21:
             {
                 if (!interlaced && gpuRequested_.load(std::memory_order_relaxed)) {
                     int gpuLen = tryGpuEncodeLocked(frame);
@@ -452,8 +454,10 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
                     pathInfo_.gpuDevice.clear();
                 }
                 BYTE* y = data;
-                BYTE* uv = data + (frame.stride * frame.height);
-                err = VMX_EncodeNV12(vmxInstance_, y, frame.stride, uv, frame.stride, interlaced);
+                BYTE* chroma = data + (frame.stride * frame.height);
+                err = (frame.codec == Codec::NV21)
+                    ? VMX_EncodeNV21(vmxInstance_, y, frame.stride, chroma, frame.stride, interlaced)
+                    : VMX_EncodeNV12(vmxInstance_, y, frame.stride, chroma, frame.stride, interlaced);
             }
             break;
         case Codec::BGRA:
@@ -532,7 +536,7 @@ int Sender::tryGpuEncodeLocked(const MediaFrame& frame) {
     const auto start = std::chrono::steady_clock::now();
     int n = gpu_->encode420sp(vmxInstance_, static_cast<const uint8_t*>(frame.data), (uint32_t)span,
                               (uint32_t)frame.stride, (uint32_t)frame.stride, (uint32_t)ySize,
-                              /*nv21=*/false, encodeBuffer_.data(), capacityInt, &t);
+                              /*nv21=*/frame.codec == Codec::NV21, encodeBuffer_.data(), capacityInt, &t);
     if (!encodedLenAcceptable(n, capacity)) {
         pathInfo_.gpuFallbacks++;
         gpuRefusedWidth_ = frame.width;
@@ -755,24 +759,23 @@ bool Sender::validateFrame(const MediaFrame& frame, std::string& why) {
                           std::string(codecName(frame.codec)) + " row (" + std::to_string(rowBytes) +
                           " bytes at width " + std::to_string(frame.width) + ")");
         need = (h - 1ull) * s + rowBytes;
-    } else if (frame.codec == Codec::NV12) {
+    } else if (frame.codec == Codec::NV12 || frame.codec == Codec::NV21) {
         if (s < w)
             return reject("stride " + std::to_string(frame.stride) + " cannot hold a luma row of " +
                           std::to_string(frame.width) + " bytes");
         // Chroma is subsampled vertically (height/2 rows), so an odd height leaves the final luma
-        // row without chroma; width evenness is checked above, height evenness is NV12's own.
+        // row without chroma; width evenness is checked above, height evenness is NV12/NV21's own.
         if ((frame.height & 1) != 0)
-            return reject("NV12 with an odd height " + std::to_string(frame.height) +
+            return reject(std::string(codecName(frame.codec)) + " with an odd height " + std::to_string(frame.height) +
                           " (the chroma plane is height/2 rows, so the last luma row has no chroma)");
-        // Y plane (h rows * stride) + interleaved UV plane (h/2 rows * stride) — both walked with
-        // frame.stride by encodeFrame(), which is why the UV half is charged at yStride here and not
-        // at whatever uvStride the caller happened to allocate with.
+        // Y plane (h rows * stride) + interleaved UV/VU plane (h/2 rows * stride) — both walked with
+        // frame.stride by encodeFrame().
         need = h * s + (h / 2ull) * s;
     } else {
         char hexBuf[12];
         std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", static_cast<unsigned>(frame.codec));
         return reject(std::string("unknown codec ") + hexBuf +
-                      " (this sender encodes BGRA/UYVY/YUY2/NV12 only)");
+                      " (this sender encodes BGRA/UYVY/YUY2/NV12/NV21 only)");
     }
 
     if (static_cast<uint64_t>(frame.dataLength) < need) {

@@ -67,7 +67,7 @@ static std::atomic<bool> g_layoutLogged{false};
  * and a JNIEnv belongs to the thread that received it. It never touched one, and now it cannot.
  */
 static jboolean postFrame(void* data, int stride, int64_t dataLength,
-                          int width, int height) {
+                          int width, int height, OMTCodec codec = OMTCodec_NV12) {
     OMTMediaFrame frame = {};
 
     auto now = std::chrono::steady_clock::now();
@@ -75,7 +75,7 @@ static jboolean postFrame(void* data, int stride, int64_t dataLength,
     int64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / 100;
 
     frame.Type = OMTFrameType_Video;
-    frame.Codec = OMTCodec_NV12;
+    frame.Codec = codec;
     frame.Width = width;
     frame.Height = height;
     frame.Stride = stride;
@@ -337,12 +337,12 @@ bool admitAndCopyPlanes(JNIEnv* env,
  *  The packer's own capacity gate is what refuses a destination that is too small — the same call,
  *  with the same reason string, that nativeSendFramePlanes has always made. */
 bool packCopy(const PlaneCopy& src, uint8_t* dst, int64_t dstCapacity,
-              omtpack::Result& packed, char* why, int whyCap) {
+              omtpack::Result& packed, char* why, int whyCap, bool allowNv21 = false) {
     omtpack::Plane y{src.y.data(), src.ySize, src.yRowStride, src.yPixelStride};
     omtpack::Plane u{src.uPtr(), src.uSize, src.uRowStride, src.uPixelStride};
     omtpack::Plane v{src.vPtr(), src.vSize, src.vRowStride, src.vPixelStride};
-    return omtpack::packNv12(y, u, v, src.width, src.height, dst, dstCapacity, &packed,
-                             why, whyCap);
+    return omtpack::packSemiPlanar(y, u, v, src.width, src.height, dst, dstCapacity,
+                                   allowNv21, &packed, why, whyCap);
 }
 
 void logLayoutOnce(const PlaneCopy& src, const omtpack::Result& packed) {
@@ -377,7 +377,7 @@ bool encodeAndPostSlot(RingSlot& slot) {
     omtpack::Result packed{};
     char why[256] = {};
     if (!packCopy(slot.copy, slot.packed.data(), (int64_t)slot.packed.size(), packed,
-                  why, static_cast<int>(sizeof(why)))) {
+                  why, static_cast<int>(sizeof(why)), /*allowNv21=*/true)) {
         LOGE("Frame %llu refused before packing: %s (y: row=%d pix=%d size=%d; u: row=%d pix=%d "
              "size=%d; v: row=%d pix=%d size=%d; %dx%d)",
              slot.seq, why, slot.copy.yRowStride, slot.copy.yPixelStride, slot.copy.ySize,
@@ -389,7 +389,8 @@ bool encodeAndPostSlot(RingSlot& slot) {
     }
     logLayoutOnce(slot.copy, packed);
     const jboolean sent = postFrame(slot.packed.data(), packed.stride, packed.dataLength,
-                                    slot.copy.width, slot.copy.height);
+                                    slot.copy.width, slot.copy.height,
+                                    packed.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12);
     if (sent == JNI_TRUE) g_ringDelivered.fetch_add(1);
     return sent == JNI_TRUE;
 }
