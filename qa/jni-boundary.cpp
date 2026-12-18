@@ -176,6 +176,8 @@ int64_t omt_send_get_bytes_sent(omt_send_t* i) { return i ? reinterpret_cast<Sen
 void omt_send_set_info_str(omt_send_t*, const char*, const char*) {}
 void omt_send_set_quality(omt_send_t*, OMTQuality) {}
 int omt_send_get_profile(omt_send_t*) { return 0; }
+void omt_send_set_gpu_encode(omt_send_t*, int) {}
+int omt_send_get_encode_path(omt_send_t*, char* out, int maxLength) { if (out && maxLength > 0) out[0] = 0; return 0; }
 } // extern "C"
 
 /* The production entry points, as OMTBridge.cpp defines them. */

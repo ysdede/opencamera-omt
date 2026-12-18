@@ -140,11 +140,73 @@ target_compile_options(omt PRIVATE
     -std=c++17
 )
 
-# Link libomt against vmx and Android libs
+# Link libomt against vmx and Android libs. dl: libomt dlopen()s libvmxgpu.so (below) on demand.
 target_link_libraries(omt
     vmx
     log
+    dl
 )
+
+# -----------------------------------------------------------------------------
+# libvmxgpu.so: optional Vulkan compute encoder (libvmx/vulkan) behind a small C ABI
+# (libomt/cpp/OMTGpuEncodeAbi.h). libomt never links it; Sender loads it with dlopen() only when the
+# "GPU encode" setting is on, and encodes on the CPU whenever it is missing or refuses a frame.
+#
+# Why a separate library: libvulkan.so exists from API 24, and this app's minSdk is 21. Linking
+# Vulkan into libomt would make libomt fail to load on API 21-23 devices; isolating it here means
+# only this file needs API 24, and the Java side loads it only on devices that report Vulkan 1.1.
+# The NDK ships libvulkan.so stubs per API level, so the API-24 stub is named explicitly.
+set(VMXGPU_ENABLED OFF)
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+  set(_vmxgpu_triple aarch64-linux-android)
+elseif(ANDROID_ABI STREQUAL "x86_64")
+  set(_vmxgpu_triple x86_64-linux-android)
+endif()
+set(_vmxgpu_sysroots "${CMAKE_SYSROOT}" "${ANDROID_TOOLCHAIN_ROOT}/sysroot")
+foreach(_sr ${_vmxgpu_sysroots})
+  foreach(_api 24 26 28)
+    if(NOT VMXGPU_VULKAN_LIB AND _sr AND EXISTS "${_sr}/usr/lib/${_vmxgpu_triple}/${_api}/libvulkan.so")
+      set(VMXGPU_VULKAN_LIB "${_sr}/usr/lib/${_vmxgpu_triple}/${_api}/libvulkan.so")
+    endif()
+  endforeach()
+endforeach()
+if(VMXGPU_VULKAN_LIB)
+  set(VMXGPU_ENABLED ON)
+else()
+  message(WARNING "libvmxgpu.so not built: no API-24 libvulkan.so stub found in the NDK sysroot. "
+                  "The app still builds and encodes on the CPU.")
+endif()
+
+if(VMXGPU_ENABLED)
+  add_library(vmxgpu SHARED
+      ${LIBOMT_DIR}/cpp/vmxgpu/OMTVmxGpu.cpp
+      ${LIBVMX_DIR}/vulkan/vmx_vulkan.cpp
+  )
+  target_include_directories(vmxgpu PRIVATE
+      ${LIBVMX_DIR}/src
+      ${LIBVMX_DIR}/vulkan
+  )
+  # Same codec flags as vmx/omt: vmx_vulkan.cpp includes vmxcodec.h, and the three must agree on
+  # ARM64/X64. Hidden visibility: the only exports are the omt_vmxgpu_* entry points.
+  target_compile_options(vmxgpu PRIVATE
+      -O3
+      -fPIC
+      -fvisibility=hidden
+      ${OMT_BASELINE_FLAGS}
+      ${OMT_ARCH_DEFINES}
+      -DANDROID
+      -fms-extensions
+      -fdeclspec
+      -Wno-macro-redefined
+      -std=c++17
+  )
+  # The shaders are compiled into vmx_vulkan_shaders.inl (SPIR-V for Vulkan 1.1); no runtime files.
+  target_link_libraries(vmxgpu
+      vmx
+      ${VMXGPU_VULKAN_LIB}
+      log
+  )
+endif()
 
 # =============================================================================
 # OMT Bridge (JNI interface for Open Camera)
@@ -186,7 +248,8 @@ set(OMT_PROVENANCE_CPP ${CMAKE_BINARY_DIR}/omt_provenance.cpp)
 # Globbed here as well so ninja re-runs the generator when any input's CONTENT changes;
 # GenProvenance.cmake re-globs at build time for the hash itself.
 file(GLOB_RECURSE OMT_PROVENANCE_INPUTS CONFIGURE_DEPENDS
-     ${LIBVMX_DIR}/src/*.cpp ${LIBVMX_DIR}/src/*.h
+     ${LIBVMX_DIR}/src/*.cpp ${LIBVMX_DIR}/src/*.h ${LIBVMX_DIR}/src/*.inc
+     ${LIBVMX_DIR}/vulkan/*.cpp ${LIBVMX_DIR}/vulkan/*.h ${LIBVMX_DIR}/vulkan/shaders/*.inl
      ${LIBOMT_DIR}/cpp/*.cpp ${LIBOMT_DIR}/cpp/*.h
      ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp ${CMAKE_CURRENT_SOURCE_DIR}/*.h
      ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
@@ -207,7 +270,11 @@ add_custom_target(omt_provenance_generate ALL
 # script leaves the file alone when the stamp is unchanged, so this does not force a relink.
 set_source_files_properties(${OMT_PROVENANCE_CPP} PROPERTIES GENERATED TRUE)
 
-foreach(_omt_lib vmx omt omtbridge)
+set(_omt_stamped_libs vmx omt omtbridge)
+if(VMXGPU_ENABLED)
+  list(APPEND _omt_stamped_libs vmxgpu)
+endif()
+foreach(_omt_lib ${_omt_stamped_libs})
     target_sources(${_omt_lib} PRIVATE ${OMT_PROVENANCE_CPP})
     add_dependencies(${_omt_lib} omt_provenance_generate)
 endforeach()

@@ -3697,6 +3697,11 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                     boolean wt = sharedPreferences.getBoolean(PreferenceKeys.WaterType, true);
                     mWaterDensity = wt ? WATER_DENSITY_SALTWATER : WATER_DENSITY_FRESHWATER;
                     break;
+                case PreferenceKeys.OmtGpuEncodeKey:
+                    // Takes effect on the next frame; nothing to restart.
+                    if (omtStreamingManager != null)
+                        omtStreamingManager.applyGpuEncodePreference();
+                    break;
                 case PreferenceKeys.OmtStreamingQualityKey:
                     if (omtStreamingManager != null && omtStreamingManager.isStreaming()) {
                         try {

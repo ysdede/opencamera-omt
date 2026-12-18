@@ -1,5 +1,8 @@
 package net.sourceforge.opencamera;
 
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.util.Log;
 import java.nio.ByteBuffer;
 
@@ -452,6 +455,41 @@ public class OMTSender {
     private native void nativeSetQuality(int quality);
 
     private native int nativeGetProfile();
+
+    private native void nativeSetGpuEncode(boolean enable);
+
+    private native String nativeGetEncodePath();
+
+    /**
+     * True when this device can run the GPU (Vulkan compute) encoder: API 24+ (libvulkan.so) and a
+     * driver that reports Vulkan 1.1, which the encoder's shaders need. Devices that pass can still
+     * fall back to the CPU at run time (no compute queue, a frame size the GPU refuses); the sender
+     * handles that frame by frame and the stream never stops for it.
+     */
+    public static boolean isGpuEncodeSupported(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false;
+        if (context == null) return false;
+        // 0x401000 = VK_API_VERSION_1_1 as PackageManager encodes it.
+        return context.getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000);
+    }
+
+    /**
+     * Encode NV12 frames on the GPU (libvmxgpu.so) instead of the CPU. Same bytes on the wire; any frame
+     * the GPU cannot take is encoded on the CPU. Remembered natively, so it also applies to a sender
+     * created later; callable before init().
+     */
+    public void setGpuEncode(boolean enable) {
+        nativeSetGpuEncode(enable);
+    }
+
+    /**
+     * One line describing which encoder made the last frame, how long it took, the GPU device, frame
+     * counts per path, and why the GPU is not in use when it is not. Empty before init().
+     */
+    public String getEncodePath() {
+        return isInitialized ? nativeGetEncodePath() : "";
+    }
 
     /**
      * Get the current VMX profile ID.

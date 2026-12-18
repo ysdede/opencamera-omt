@@ -9,6 +9,8 @@
 // VMX_MIN/MAX_WIDTH/HEIGHT: the codec's own dimension limits. validateFrame() quotes them rather
 // than repeating the numbers, so the sender's gate and VMX_Create() cannot drift apart.
 #include "../../libvmx/src/vmxcodec_common.h"
+#include "OMTGpuEncode.h"
+#include <chrono>
 
 #include <cmath>     // std::isfinite: an aspect ratio that is NaN/Inf/0 is a header nobody can render
 #include <cstring>
@@ -56,6 +58,7 @@ inline const char* codecName(int codec) {
     if (codec == Codec::UYVY) return "UYVY";
     if (codec == Codec::YUY2) return "YUY2";
     if (codec == Codec::NV12) return "NV12";
+    if (codec == Codec::NV21) return "NV21";
     return "unknown";
 }
 } // namespace
@@ -69,6 +72,8 @@ Sender::~Sender() {
     LOGI("Sender: destroying");
     stop();
     destroyEncoder();
+    std::lock_guard<std::mutex> lock(encoderMutex_);
+    gpu_.reset();
 }
 
 bool Sender::start() {
@@ -387,6 +392,9 @@ void Sender::destroyEncoder() {
     currentWidth_ = 0;
     currentHeight_ = 0;
     currentColorSpace_ = -1;   // -1, not 0: 0 is a real colour space (Undefined). See OMTSender.h.
+    // The GPU context outlives encoders (it is per device, not per size); only the per-size refusal
+    // is forgotten. VMX_VulkanPrepare re-sizes its buffers for the next instance on first use.
+    gpuRefusedWidth_ = gpuRefusedHeight_ = 0;
 }
 
 EncoderIdentity Sender::encoderIdentity() const {
@@ -423,6 +431,7 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
     
     int interlaced = (frame.flags & VideoFlags::Interlaced) ? 1 : 0;
     VMX_ERR err = VMX_ERR_UNKNOWN;
+    const auto cpuStart = std::chrono::steady_clock::now();
     
     BYTE* data = static_cast<BYTE*>(frame.data);
     
@@ -434,11 +443,21 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
         case Codec::YUY2:
             err = VMX_EncodeYUY2(vmxInstance_, data, frame.stride, interlaced);
             break;
-        case 0x3231564E:  // NV12
+        case Codec::NV12:
+        case Codec::NV21:
             {
+                if (!interlaced && gpuRequested_.load(std::memory_order_relaxed)) {
+                    int gpuLen = tryGpuEncodeLocked(frame);
+                    if (gpuLen > 0) return gpuLen;
+                } else if (gpu_ && !gpuRequested_.load(std::memory_order_relaxed)) {
+                    gpu_.reset();   // the setting went off: give the GPU memory back
+                    pathInfo_.gpuDevice.clear();
+                }
                 BYTE* y = data;
-                BYTE* uv = data + (frame.stride * frame.height);
-                err = VMX_EncodeNV12(vmxInstance_, y, frame.stride, uv, frame.stride, interlaced);
+                BYTE* chroma = data + (frame.stride * frame.height);
+                err = (frame.codec == Codec::NV21)
+                    ? VMX_EncodeNV21(vmxInstance_, y, frame.stride, chroma, frame.stride, interlaced)
+                    : VMX_EncodeNV12(vmxInstance_, y, frame.stride, chroma, frame.stride, interlaced);
             }
             break;
         case Codec::BGRA:
@@ -473,7 +492,93 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
              encodedLen, capacity);
         return 0;
     }
+    pathInfo_.cpuFrames++;
+    pathInfo_.lastPath = 1;
+    pathInfo_.lastEncodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
     return encodedLen;
+}
+
+// GPU encode of one NV12 frame, under encoderMutex_. Every way of not producing a frame returns 0 and
+// the caller encodes the same frame on the CPU, so turning the setting on can never cost a frame.
+int Sender::tryGpuEncodeLocked(const MediaFrame& frame) {
+    if (gpuUnavailable_) return 0;
+    if (frame.width == gpuRefusedWidth_ && frame.height == gpuRefusedHeight_) {
+        pathInfo_.gpuFallbacks++;
+        return 0;
+    }
+    if (!gpu_) {
+        std::string why;
+        gpu_ = GpuEncoder::create(why);
+        if (!gpu_) {
+            gpuUnavailable_ = true;
+            gpuNote_ = "GPU encode unavailable: " + why;
+            LOGW("Sender: %s — encoding on the CPU", gpuNote_.c_str());
+            return 0;
+        }
+        gpuNote_.clear();
+        pathInfo_.gpuDevice = gpu_->deviceName();
+        LOGI("Sender: GPU encode on '%s'", pathInfo_.gpuDevice.c_str());
+    }
+    if (frame.stride <= 0 || frame.height <= 0) return 0;
+    // The same span validateFrame() charged for NV12: the Y plane, then height/2 chroma rows walked
+    // with the same stride, the last one only `width` bytes long. That is all the shader reads.
+    const uint64_t ySize = (uint64_t)frame.stride * (uint64_t)frame.height;
+    const uint64_t span = ySize + (uint64_t)frame.stride * (uint64_t)(frame.height / 2 - 1) +
+                          (uint64_t)frame.width;
+    if (span > (uint64_t)frame.dataLength || span > 0xFFFFFFFFull) {
+        pathInfo_.gpuFallbacks++;
+        return 0;
+    }
+    const size_t capacity = encodeBuffer_.size();
+    const int capacityInt = capacity > (size_t)INT_MAX ? INT_MAX : (int)capacity;
+    OmtVmxGpuTiming t{};
+    const auto start = std::chrono::steady_clock::now();
+    int n = gpu_->encode420sp(vmxInstance_, static_cast<const uint8_t*>(frame.data), (uint32_t)span,
+                              (uint32_t)frame.stride, (uint32_t)frame.stride, (uint32_t)ySize,
+                              /*nv21=*/frame.codec == Codec::NV21, encodeBuffer_.data(), capacityInt, &t);
+    if (!encodedLenAcceptable(n, capacity)) {
+        pathInfo_.gpuFallbacks++;
+        gpuRefusedWidth_ = frame.width;
+        gpuRefusedHeight_ = frame.height;
+        gpuNote_ = "GPU refused " + std::to_string(frame.width) + "x" + std::to_string(frame.height) +
+                   " (needs width divisible by 16 and even height), encoding it on the CPU";
+        LOGW("Sender: %s", gpuNote_.c_str());
+        return 0;
+    }
+    pathInfo_.gpuFrames++;
+    pathInfo_.lastPath = 2;
+    pathInfo_.lastEncodeMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    pathInfo_.lastUploadMs = t.uploadMs;
+    pathInfo_.lastGpuShaderMs = t.gpuShaderMs;
+    pathInfo_.lastGpuEntropyMs = t.gpuEntropyShaderMs;
+    return n;
+}
+
+void Sender::setGpuEncode(bool enable) {
+    std::lock_guard<std::mutex> lock(encoderMutex_);
+    if (enable && !gpuRequested_.load()) {
+        // A fresh request gets a fresh try: the device or the library may be there now.
+        gpuUnavailable_ = false;
+        gpuRefusedWidth_ = gpuRefusedHeight_ = 0;
+        gpuNote_.clear();
+    }
+    gpuRequested_.store(enable);
+    if (!enable && gpu_) {
+        gpu_.reset();
+        pathInfo_.gpuDevice.clear();
+    }
+    LOGI("Sender: GPU encode %s", enable ? "requested" : "off");
+}
+
+EncodePathInfo Sender::encodePathInfo() const {
+    std::lock_guard<std::mutex> lock(encoderMutex_);
+    EncodePathInfo info = pathInfo_;
+    info.gpuRequested = gpuRequested_.load();
+    info.gpuActive = gpu_ != nullptr;
+    info.gpuNote = gpuNote_;
+    return info;
 }
 
 // The publishable range, spelled out so the host suite can assert it directly: a positive length
@@ -654,24 +759,23 @@ bool Sender::validateFrame(const MediaFrame& frame, std::string& why) {
                           std::string(codecName(frame.codec)) + " row (" + std::to_string(rowBytes) +
                           " bytes at width " + std::to_string(frame.width) + ")");
         need = (h - 1ull) * s + rowBytes;
-    } else if (frame.codec == Codec::NV12) {
+    } else if (frame.codec == Codec::NV12 || frame.codec == Codec::NV21) {
         if (s < w)
             return reject("stride " + std::to_string(frame.stride) + " cannot hold a luma row of " +
                           std::to_string(frame.width) + " bytes");
         // Chroma is subsampled vertically (height/2 rows), so an odd height leaves the final luma
-        // row without chroma; width evenness is checked above, height evenness is NV12's own.
+        // row without chroma; width evenness is checked above, height evenness is NV12/NV21's own.
         if ((frame.height & 1) != 0)
-            return reject("NV12 with an odd height " + std::to_string(frame.height) +
+            return reject(std::string(codecName(frame.codec)) + " with an odd height " + std::to_string(frame.height) +
                           " (the chroma plane is height/2 rows, so the last luma row has no chroma)");
-        // Y plane (h rows * stride) + interleaved UV plane (h/2 rows * stride) — both walked with
-        // frame.stride by encodeFrame(), which is why the UV half is charged at yStride here and not
-        // at whatever uvStride the caller happened to allocate with.
+        // Y plane (h rows * stride) + interleaved UV/VU plane (h/2 rows * stride) — both walked with
+        // frame.stride by encodeFrame().
         need = h * s + (h / 2ull) * s;
     } else {
         char hexBuf[12];
         std::snprintf(hexBuf, sizeof(hexBuf), "0x%08X", static_cast<unsigned>(frame.codec));
         return reject(std::string("unknown codec ") + hexBuf +
-                      " (this sender encodes BGRA/UYVY/YUY2/NV12 only)");
+                      " (this sender encodes BGRA/UYVY/YUY2/NV12/NV21 only)");
     }
 
     if (static_cast<uint64_t>(frame.dataLength) < need) {

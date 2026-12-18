@@ -5,6 +5,7 @@
  * by wrapping the C++ omt::Sender and omt::Discovery classes.
  */
 
+#include <cstdio>
 #include "../libomt.h"
 #include "OMTSender.h"
 #include "OMTDiscovery.h"
@@ -282,6 +283,36 @@ int omt_send_get_profile(omt_send_t* instance) {
     if (!instance) return 0;
     auto* sender = reinterpret_cast<omt::Sender*>(instance);
     return sender->getCurrentProfile();
+}
+
+// GPU encode (libvmxgpu.so, see OMTGpuEncode.h). Off unless the app turns it on.
+void omt_send_set_gpu_encode(omt_send_t* instance, int enable) {
+    if (!instance) return;
+    reinterpret_cast<omt::Sender*>(instance)->setGpuEncode(enable != 0);
+}
+
+// One line for logcat / the UI: which encoder made the last frame and how long it took.
+// Returns the length written (without the terminator), 0 when there is nothing to say.
+int omt_send_get_encode_path(omt_send_t* instance, char* out, int maxLength) {
+    if (!instance || !out || maxLength <= 0) return 0;
+    const omt::EncodePathInfo p = reinterpret_cast<omt::Sender*>(instance)->encodePathInfo();
+    char gpuTimes[96] = "";
+    if (p.lastPath == 2) {
+        if (p.lastGpuShaderMs >= 0)
+            snprintf(gpuTimes, sizeof(gpuTimes), ", upload %.2f ms, gpu dct %.2f ms, gpu entropy %.2f ms",
+                     p.lastUploadMs, p.lastGpuShaderMs, p.lastGpuEntropyMs);
+        else
+            snprintf(gpuTimes, sizeof(gpuTimes), ", upload %.2f ms", p.lastUploadMs);
+    }
+    const char* path = p.lastPath == 2 ? "GPU" : p.lastPath == 1 ? "CPU" : "none yet";
+    int n = snprintf(out, (size_t)maxLength,
+                     "encode=%s last=%.2f ms%s | gpu setting=%s device=%s | frames gpu=%lld cpu=%lld fallback=%lld%s%s",
+                     path, p.lastEncodeMs, gpuTimes, p.gpuRequested ? "on" : "off",
+                     p.gpuDevice.empty() ? "-" : p.gpuDevice.c_str(), (long long)p.gpuFrames,
+                     (long long)p.cpuFrames, (long long)p.gpuFallbacks,
+                     p.gpuNote.empty() ? "" : " | ", p.gpuNote.c_str());
+    if (n < 0) return 0;
+    return n < maxLength ? n : maxLength - 1;
 }
 
 void omt_send_set_quality(omt_send_t* instance, OMTQuality quality) {

@@ -79,6 +79,7 @@ struct Result {
     int stride = 0;          // the ONE stride to declare for both planes (the luma rowStride)
     int64_t dataLength = 0;  // == stride*height + (stride*height)/2, always
     Layout layout = Layout::Unknown;
+    bool isNv21 = false;     // true when chroma plane was copied verbatim in VU (NV21) order
 };
 
 inline const char* layoutName(Layout l) {
@@ -142,7 +143,8 @@ inline void setWhy(char* why, int cap, const char* msg) {
  */
 struct ChromaPlan {
     Layout layout = Layout::Unknown;
-    bool verbatimU = false;   // the U window provably IS the interleaved plane: memcpy it
+    bool verbatimU = false;   // the U window provably IS the interleaved NV12 plane: memcpy it
+    bool verbatimV = false;   // the V window provably IS the interleaved NV21 plane: memcpy it when NV21 is allowed
     Plane cb;                 // where Cb is read from — its own data/size/rowStride/pixelStride
     Plane cr;                 // where Cr is read from — likewise, never inferred from cb
 };
@@ -247,6 +249,7 @@ inline bool planChroma(const Plane& u, const Plane& v, int64_t w, int64_t chroma
         plan->cb = u;   // MQ2 anchor: exchanging these two lines is the VU ordering defect — Cb is the
         plan->cr = v;   // byte the HAL pointed planes[1] at, whichever half of the pair that happens to be
         plan->verbatimU = false;   // the U window's odd bytes are the NEIGHBOURING column's Cr
+        plan->verbatimV = uWindowIsTheWholePlane(v, w, chromaRows);
         return true;
     }
     if (off == 0) {
@@ -270,10 +273,11 @@ inline bool planChroma(const Plane& u, const Plane& v, int64_t w, int64_t chroma
  * passes the plane buffers straight from Image.Plane.getBuffer() cannot make this over-read — as
  * long as `size` is the truth about that buffer, which is what admitSource() is for.
  */
-inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
-                     int width, int height,
-                     uint8_t* dst, int64_t dstCapacity,
-                     Result* out, char* why, int whyCap) {
+inline bool packSemiPlanar(const Plane& y, const Plane& u, const Plane& v,
+                           int width, int height,
+                           uint8_t* dst, int64_t dstCapacity,
+                           bool allowNv21,
+                           Result* out, char* why, int whyCap) {
     if (out != nullptr) *out = Result{};
     if (dst == nullptr) { detail::setWhy(why, whyCap, "null destination buffer"); return false; }
     if (out == nullptr) { detail::setWhy(why, whyCap, "null result"); return false; }
@@ -281,9 +285,6 @@ inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
         detail::setWhy(why, whyCap, "non-positive frame dimensions");
         return false;
     }
-    // Chroma is width/2 by height/2; an odd dimension would leave the last row or column without
-    // chroma. validateFrame() refuses an odd NV12 height too — catching it here keeps the packer
-    // from writing a half-populated plane before anybody asks.
     if ((width & 1) != 0 || (height & 1) != 0) {
         detail::setWhy(why, whyCap, "odd width/height cannot be subsampled 4:2:0");
         return false;
@@ -293,7 +294,6 @@ inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
     const int64_t chromaRows = h / 2;
     const int64_t chromaCols = w / 2;
 
-    /* ---- the luma plane: always 1 byte per sample, walked with its own rowStride ---- */
     if (y.data == nullptr) { detail::setWhy(why, whyCap, "null Y plane"); return false; }
     if (y.pixelStride != 1) {
         detail::setWhy(why, whyCap, "Y plane pixelStride is not 1 (not a YUV_420_888 luma plane)");
@@ -309,22 +309,16 @@ inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
         return false;
     }
 
-    /* ---- which chroma layout did the HAL report? This is the whole defect. ---- */
     ChromaPlan plan;
     if (!planChroma(u, v, w, chromaRows, chromaCols, &plan, why, whyCap)) return false;
 
-    const int64_t stride = y.rowStride;  // the single stride the encoder will use for BOTH planes
+    const int64_t stride = y.rowStride;
     const int64_t dataLength = h * stride + chromaRows * stride;
     if (dstCapacity < dataLength) {
         detail::setWhy(why, whyCap, "destination buffer smaller than stride*height*3/2");
         return false;
     }
 
-    /* ---- bound each component by ITS OWN descriptor, not by the U plane's ----
-     * The last byte a component may be read at is (rows-1)*rowStride + (cols-1)*pixelStride. Note the
-     * trailing `+1`, not `+pixelStride`: Image.Plane.getBuffer() only guarantees data up to the last
-     * SAMPLE, and a HAL is allowed to stop its view there. Asking for the rest of the row would
-     * reject a valid frame to satisfy a check that was never in the contract. */
     struct Bound { const char* name; const Plane* p; };
     const Bound bounds[2] = { { "Cb", &plan.cb }, { "Cr", &plan.cr } };
     for (const Bound& b : bounds) {
@@ -346,29 +340,30 @@ inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
         }
     }
 
-    /* ---- write it ---- */
     for (int64_t r = 0; r < h; ++r) {
         uint8_t* row = dst + r * stride;
         std::memcpy(row, y.data + r * static_cast<int64_t>(y.rowStride), static_cast<size_t>(w));
         if (stride > w) std::memset(row + w, 0, static_cast<size_t>(stride - w));
     }
     uint8_t* uv = dst + h * stride;  // where encodeFrame() will point VMX — do not move it
+    bool outNv21 = false;
     if (plan.verbatimU) {
-        /* The one case where the U buffer IS an NV12 plane, proven by planChroma: same allocation as
-         * Cr, Cr immediately after Cb, matching row strides, and a window that reaches the last byte
-         * of the last pair. Anything else lands in the else branch below. */
         for (int64_t r = 0; r < chromaRows; ++r) {
             uint8_t* row = uv + r * stride;
             std::memcpy(row, plan.cb.data + r * static_cast<int64_t>(plan.cb.rowStride),
                         static_cast<size_t>(w));
             if (stride > w) std::memset(row + w, 0, static_cast<size_t>(stride - w));
         }
+    } else if (allowNv21 && plan.verbatimV) {
+        // Direct NV21 (VU) copy: skips per-pixel U/V swap loop when caller encodes via VMX_EncodeNV21 / GPU NV21.
+        for (int64_t r = 0; r < chromaRows; ++r) {
+            uint8_t* row = uv + r * stride;
+            std::memcpy(row, plan.cr.data + r * static_cast<int64_t>(plan.cr.rowStride),
+                        static_cast<size_t>(w));
+            if (stride > w) std::memset(row + w, 0, static_cast<size_t>(stride - w));
+        }
+        outNv21 = true;
     } else {
-        /* Sample each component from its own plane, at its own spacing. This covers planar I420,
-         * VU-backed semiplanar, separate stride-2 buffers, and a trimmed Cb view — four shapes that
-         * look identical to a pixelStride test and produce four different byte streams if you guess.
-         * A build that forgets to interleave here sends a chroma plane whose every second byte
-         * belongs to the wrong component. */
         for (int64_t r = 0; r < chromaRows; ++r) {
             const uint8_t* srcU = plan.cb.data + r * static_cast<int64_t>(plan.cb.rowStride);
             const uint8_t* srcV = plan.cr.data + r * static_cast<int64_t>(plan.cr.rowStride);
@@ -384,7 +379,15 @@ inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
     out->stride = static_cast<int>(stride);
     out->dataLength = dataLength;
     out->layout = plan.layout;
+    out->isNv21 = outNv21;
     return true;
+}
+
+inline bool packNv12(const Plane& y, const Plane& u, const Plane& v,
+                     int width, int height,
+                     uint8_t* dst, int64_t dstCapacity,
+                     Result* out, char* why, int whyCap) {
+    return packSemiPlanar(y, u, v, width, height, dst, dstCapacity, false, out, why, whyCap);
 }
 
 /* ================================================================== *

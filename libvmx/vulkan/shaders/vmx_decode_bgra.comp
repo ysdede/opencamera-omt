@@ -1,0 +1,364 @@
+#version 450
+/*
+ * MIT License — Bit-exact VMX 8-bit compact quantized coefficients -> BGRA/BGRX
+ * Vulkan compute shader (InvQuant + 8x8 Integer IDCT + YUV4224->BGRA/BGRX).
+ *
+ * One workgroup (16x8 = 128 threads) reconstructs one 16x8 pixel macroblock pair:
+ *   - 2 Y blocks (8x8 each)
+ *   - 1 U block (8x8)
+ *   - 1 V block (8x8)
+ *   - 2 A blocks (8x8 each, when HasAlpha != 0)
+ *
+ * Pure #version 450 GLSL — no int16/int64 extensions required.
+ */
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BlockHeaders {
+    uvec4 Blocks[];
+} InHdr;
+
+layout(std430, binding = 1) readonly buffer AcWords {
+    uint Words[];
+} InAc;
+
+layout(std430, binding = 2) writeonly buffer OutputPixels {
+    uint Pixels[];
+} Dst;
+
+layout(std140, binding = 3) uniform DecodeParamsBlock {
+    uint Width;
+    uint Height;
+    uint AlignedHeight;
+    uint StridePixels;
+
+    uint ColorSpace;   // 601 or 709
+    uint HasAlpha;
+    uint Reserved0;
+    uint Reserved1;
+
+    uvec4 PlaneBlockCols; // (Y, U, V, A)
+    uvec4 PlaneHdrBase;   // block index base in InHdr.Blocks
+    uvec4 PlaneAcBase;    // uint32 word base in InAc.Words
+
+    uvec4 Dequant[16];    // 64 x uint16 stored as uint32
+} Params;
+
+shared int sBlk[6][64];
+shared int sDcOnly[6];
+shared int sDcVal[6];
+
+const int ZIGZAG[64] = int[64](
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+);
+
+// Exact IDCT row tables (tab_i_04, tab_i_17, tab_i_26, tab_i_35)
+const int TAB_I[4][32] = int[4][32](
+    // tab_i_04 (rows 0, 4)
+    int[32](
+        16384,  21407,  16384,   8867,  16384,  -8867,  16384, -21407,
+        16384,   8867, -16384, -21407, -16384,  21407,  16384,  -8867,
+        22725,  19266,  19266,  -4520,  12873, -22725,   4520, -12873,
+        12873,   4520, -22725, -12873,   4520,  19266,  19266, -22725
+    ),
+    // tab_i_17 (rows 1, 7)
+    int[32](
+        22725,  29692,  22725,  12299,  22725, -12299,  22725, -29692,
+        22725,  12299, -22725, -29692, -22725,  29692,  22725, -12299,
+        31521,  26722,  26722,  -6270,  17855, -31521,   6270, -17855,
+        17855,   6270, -31521, -17855,   6270,  26722,  26722, -31521
+    ),
+    // tab_i_26 (rows 2, 6)
+    int[32](
+        21407,  27969,  21407,  11585,  21407, -11585,  21407, -27969,
+        21407,  11585, -21407, -27969, -21407,  27969,  21407, -11585,
+        29692,  25172,  25172,  -5906,  16819, -29692,   5906, -16819,
+        16819,   5906, -29692, -16819,   5906,  25172,  25172, -29692
+    ),
+    // tab_i_35 (rows 3, 5)
+    int[32](
+        19266,  25172,  19266,  10426,  19266, -10426,  19266, -25172,
+        19266,  10426, -19266, -25172, -19266,  25172,  19266, -10426,
+        26722,  22654,  22654,  -5315,  15137, -26722,   5315, -15137,
+        15137,   5315, -26722, -15137,   5315,  22654,  22654, -26722
+    )
+);
+
+const int ROW_TAB_IDX[8] = int[8](0, 1, 2, 3, 0, 3, 2, 1);
+
+int sat16(int x) { return clamp(x, -32768, 32767); }
+int adds16(int a, int b) { return clamp(a + b, -32768, 32767); }
+int subs16(int a, int b) { return clamp(a - b, -32768, 32767); }
+int wrap16(int x) { return bitfieldExtract(x, 0, 16); }
+int mulhi16(int a, int b) { return (a * b) >> 16; }
+
+int loadDequant(int idx) { return int(Params.Dequant[idx >> 2][idx & 3]); }
+
+void main() {
+    uint tx = gl_LocalInvocationID.x; // 0..15
+    uint ty = gl_LocalInvocationID.y; // 0..7
+    uint lid = ty * 16u + tx;         // 0..127
+
+    uint mbX = gl_WorkGroupID.x;
+    uint mbY = gl_WorkGroupID.y;
+
+    uint numBlocks = (Params.HasAlpha != 0u) ? 6u : 4u;
+
+    // 1. Clear shared coefficient blocks (128 threads x 3 writes = 384 ints)
+    for (uint b = 0u; b < numBlocks; b += 2u) {
+        uint idx0 = lid & 63u;
+        uint boff = (lid >= 64u) ? 1u : 0u;
+        sBlk[b + boff][idx0] = 0;
+    }
+
+    barrier();
+
+    // 2. Unpack compact block headers + dequantize nonzero zigzag AC coefficients
+    if (lid < numBlocks) {
+        uint b = lid;
+        uint planeIdx = (b <= 1u) ? 0u : ((b == 2u) ? 1u : ((b == 3u) ? 2u : 3u));
+        uint bx = (planeIdx == 0u || planeIdx == 3u) ? (mbX * 2u + (b & 1u)) : mbX;
+        uint blockCols = Params.PlaneBlockCols[planeIdx];
+        int addVal = (planeIdx == 0u || planeIdx == 3u) ? 128 : 0;
+
+        if (bx >= blockCols) {
+            sDcOnly[b] = 1;
+            sDcVal[b] = (planeIdx == 3u) ? 255 : ((planeIdx == 0u) ? 0 : 128);
+        } else {
+            uint hdrIdx = Params.PlaneHdrBase[planeIdx] + mbY * blockCols + bx;
+            uvec4 hdr = InHdr.Blocks[hdrIdx];
+            int dc = wrap16(int(hdr.x));
+            uint acWordOffset = hdr.y;
+            uint rawMaskLo = hdr.z;
+            uint maskLo = rawMaskLo & ~1u;
+            uint maskHi = hdr.w;
+
+            if ((rawMaskLo | maskHi) == 0u) {
+                sDcOnly[b] = 1;
+                int v = wrap16(wrap16(dc + 4) >> 3);
+                v = wrap16(v + addVal);
+                sDcVal[b] = clamp(v, 0, 255);
+            } else {
+                sDcOnly[b] = 0;
+                // DC dequant: (mullo_epi16(dc, mat[0]) >> 4)
+                sBlk[b][0] = wrap16(dc * loadDequant(0)) >> 4;
+
+                uint acBase = Params.PlaneAcBase[planeIdx] + acWordOffset;
+                uint acIdx = 0u;
+                uint curWord = 0u;
+
+                uint m = maskLo;
+                while (m != 0u) {
+                    int z = findLSB(m);
+                    m &= (m - 1u);
+                    if ((acIdx & 1u) == 0u) curWord = InAc.Words[acBase + (acIdx >> 1u)];
+                    int coeff = ((acIdx & 1u) == 0u)
+                        ? bitfieldExtract(int(curWord), 0, 16)
+                        : bitfieldExtract(int(curWord), 16, 16);
+                    acIdx++;
+                    int pos = ZIGZAG[z];
+                    sBlk[b][pos] = wrap16(coeff * loadDequant(pos)) >> 4;
+                }
+
+                m = maskHi;
+                while (m != 0u) {
+                    int z = findLSB(m) + 32;
+                    m &= (m - 1u);
+                    if ((acIdx & 1u) == 0u) curWord = InAc.Words[acBase + (acIdx >> 1u)];
+                    int coeff = ((acIdx & 1u) == 0u)
+                        ? bitfieldExtract(int(curWord), 0, 16)
+                        : bitfieldExtract(int(curWord), 16, 16);
+                    acIdx++;
+                    int pos = ZIGZAG[z];
+                    sBlk[b][pos] = wrap16(coeff * loadDequant(pos)) >> 4;
+                }
+            }
+        }
+    }
+
+    barrier();
+
+    // 3. 1D Row IDCT (8 rows per block -> 48 threads active)
+    if (lid < numBlocks * 8u) {
+        uint b = lid >> 3u;
+        if (sDcOnly[b] == 0) {
+            uint row = lid & 7u;
+            int ti = ROW_TAB_IDX[row];
+
+            int a0 = sBlk[b][row * 8u + 0u];
+            int a1 = sBlk[b][row * 8u + 1u];
+            int a2 = sBlk[b][row * 8u + 2u];
+            int a3 = sBlk[b][row * 8u + 3u];
+            int a4 = sBlk[b][row * 8u + 4u];
+            int a5 = sBlk[b][row * 8u + 5u];
+            int a6 = sBlk[b][row * 8u + 6u];
+            int a7 = sBlk[b][row * 8u + 7u];
+
+            // Fast zero-row skip (exact: (0 + 1024) >> 11 == 0)
+            if ((a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) != 0) {
+                int ev[4];
+                int od[4];
+                for (int k = 0; k < 4; k++) {
+                    ev[k] = (a0 * TAB_I[ti][2 * k]      + a2 * TAB_I[ti][2 * k + 1] + 1024)
+                          + (a4 * TAB_I[ti][8 + 2 * k]  + a6 * TAB_I[ti][8 + 2 * k + 1]);
+                    od[k] = (a1 * TAB_I[ti][16 + 2 * k] + a3 * TAB_I[ti][16 + 2 * k + 1])
+                          + (a5 * TAB_I[ti][24 + 2 * k] + a7 * TAB_I[ti][24 + 2 * k + 1]);
+                }
+                for (int k = 0; k < 4; k++) {
+                    sBlk[b][row * 8u + uint(k)]      = sat16((ev[k] + od[k]) >> 11);
+                    sBlk[b][row * 8u + uint(4 + k)]  = sat16((ev[3 - k] - od[3 - k]) >> 11);
+                }
+            }
+        }
+    }
+
+    barrier();
+
+    // 4. 1D Column IDCT + addVal + saturate [0, 255] (8 cols per block -> 48 threads active)
+    if (lid < numBlocks * 8u) {
+        uint b = lid >> 3u;
+        uint col = lid & 7u;
+
+        if (sDcOnly[b] != 0) {
+            int dv = sDcVal[b];
+            for (uint r = 0u; r < 8u; r++) {
+                sBlk[b][r * 8u + col] = dv;
+            }
+        } else {
+            uint planeIdx = (b <= 1u) ? 0u : ((b == 2u) ? 1u : ((b == 3u) ? 2u : 3u));
+            int addVal = (planeIdx == 0u || planeIdx == 3u) ? 128 : 0;
+
+            int row0 = sBlk[b][0u * 8u + col];
+            int row1 = sBlk[b][1u * 8u + col];
+            int row2 = sBlk[b][2u * 8u + col];
+            int row3 = sBlk[b][3u * 8u + col];
+            int row4 = sBlk[b][4u * 8u + col];
+            int row5 = sBlk[b][5u * 8u + col];
+            int row6 = sBlk[b][6u * 8u + col];
+            int row7 = sBlk[b][7u * 8u + col];
+
+            // Exact match to VMX_IDCT256_Tail lines 590-720
+            int x0 = mulhi16(row5, -21746);
+            int x1 = mulhi16(-21746, row3);
+            int x4 = mulhi16(row7, 13036);
+            x0 = adds16(x0, row5);
+            int x5 = mulhi16(13036, row1);
+            x1 = adds16(x1, row3);
+            x0 = adds16(x0, row3);
+            int x2 = subs16(row5, x1);
+            int x7 = mulhi16(row6, 27146);
+            x1 = x0;
+            int x3 = mulhi16(27146, row2);
+            x5 = subs16(x5, row7);
+            x4 = adds16(x4, row1);
+            x0 = adds16(x0, x4);
+            x0 = adds16(x0, 1);
+            x4 = subs16(x4, x1);
+            int x6 = x5;
+            x5 = subs16(x5, x2);
+            x5 = adds16(x5, 1);
+            x6 = adds16(x6, x2);
+            int temp7 = x0;
+            x1 = x4;
+            x4 = adds16(x4, x5);
+            x2 = mulhi16(-19195, x4);
+            int temp3 = x6;
+            x1 = subs16(x1, x5);
+            x7 = adds16(x7, row2);
+            x3 = subs16(x3, row6);
+            x6 = row0;
+            x0 = mulhi16(-19195, x1);
+            x5 = adds16(row4, x6);
+            x6 = subs16(x6, row4);
+            x4 = adds16(x4, x2) | 1;
+            x0 = adds16(x0, x1) | 1;
+            x2 = x5;
+            x5 = adds16(x5, x7);
+            x1 = x6;
+            x5 = adds16(x5, 32); // IRND_INV_COL
+            x2 = subs16(x2, x7);
+            x7 = temp7;
+            x6 = adds16(x6, x3);
+            x6 = adds16(x6, 32); // IRND_INV_COL
+            x7 = adds16(x7, x5) >> 6;
+            x1 = subs16(x1, x3);
+            x1 = adds16(x1, 31); // IRND_INV_CORR
+            x3 = x6;
+            x2 = adds16(x2, 31); // IRND_INV_CORR
+            x6 = adds16(x6, x4) >> 6;
+
+            int out0 = clamp(adds16(x7, addVal), 0, 255);
+            int out1 = clamp(adds16(x6, addVal), 0, 255);
+
+            int x7b = subs16(x1, x0) >> 6;
+            int x1b = adds16(x1, x0) >> 6;
+            int x5b = subs16(x5, temp7) >> 6;
+            int x3b = subs16(x3, x4) >> 6;
+            int x6b = adds16(temp3, x2) >> 6;
+            int x2b = subs16(x2, temp3) >> 6;
+
+            int out2 = clamp(adds16(x1b, addVal), 0, 255);
+            int out3 = clamp(adds16(x6b, addVal), 0, 255);
+            int out4 = clamp(adds16(x2b, addVal), 0, 255);
+            int out5 = clamp(adds16(x7b, addVal), 0, 255);
+            int out6 = clamp(adds16(x3b, addVal), 0, 255);
+            int out7 = clamp(adds16(x5b, addVal), 0, 255);
+
+            sBlk[b][0u * 8u + col] = out0;
+            sBlk[b][1u * 8u + col] = out1;
+            sBlk[b][2u * 8u + col] = out2;
+            sBlk[b][3u * 8u + col] = out3;
+            sBlk[b][4u * 8u + col] = out4;
+            sBlk[b][5u * 8u + col] = out5;
+            sBlk[b][6u * 8u + col] = out6;
+            sBlk[b][7u * 8u + col] = out7;
+        }
+    }
+
+    barrier();
+
+    // 5. Bit-exact YUV4224 -> BGRA/BGRX (all 128 threads)
+    uint px = mbX * 16u + tx;
+    uint py = mbY * 8u + ty;
+    if (px >= Params.Width || py >= Params.Height) return;
+
+    uint yBlk = (tx < 8u) ? 0u : 1u;
+    uint yCol = tx & 7u;
+    int Y = sBlk[yBlk][ty * 8u + yCol];
+    int U = sBlk[2][ty * 8u + (tx >> 1u)];
+    int V = sBlk[3][ty * 8u + (tx >> 1u)];
+    int A = (Params.HasAlpha != 0u) ? sBlk[4u + yBlk][ty * 8u + yCol] : 255;
+
+    int ySub = max(0, Y - 16);
+    int uSub = U - 128;
+    int vSub = V - 128;
+
+    int c0 = 19077;
+    int c1 = (Params.ColorSpace == 601u) ? 26149 : 29372;
+    int c2 = (Params.ColorSpace == 601u) ?  6419 :  3494;
+    int c3 = (Params.ColorSpace == 601u) ? 13320 :  8731;
+    int c4 = (Params.ColorSpace == 601u) ? 16525 : 17305;
+
+    int yS = mulhi16(wrap16(ySub << 6), c0);
+    int vS = wrap16(vSub << 6);
+    int uS = wrap16(uSub << 6);
+    int uS7 = wrap16(uSub << 7);
+
+    int r16 = adds16(mulhi16(vS, c1), yS);
+    int b16 = adds16(mulhi16(uS7, c4), yS);
+    int g16 = subs16(subs16(yS, mulhi16(uS, c2)), mulhi16(vS, c3));
+
+    uint R = uint(clamp(adds16(r16, 8) >> 4, 0, 255));
+    uint G = uint(clamp(adds16(g16, 8) >> 4, 0, 255));
+    uint B = uint(clamp(adds16(b16, 8) >> 4, 0, 255));
+    uint Au = uint(clamp(A, 0, 255));
+
+    Dst.Pixels[py * Params.StridePixels + px] = B | (G << 8u) | (R << 16u) | (Au << 24u);
+}

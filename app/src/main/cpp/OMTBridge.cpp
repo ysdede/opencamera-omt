@@ -37,6 +37,11 @@
 // Global sender instance (thread-safe access)
 static omt_send_t* g_sender = nullptr;
 static std::mutex g_senderMutex;
+// The "GPU encode" setting, kept here so a sender created after the setting changed gets it too.
+// Guarded by g_senderMutex.
+static bool g_gpuEncode = false;
+extern "C" void omt_send_set_gpu_encode(omt_send_t* instance, int enable);
+extern "C" int omt_send_get_encode_path(omt_send_t* instance, char* out, int maxLength);
 
 // Frame configuration (set during init, used during send)
 static int g_width = 0;
@@ -62,7 +67,7 @@ static std::atomic<bool> g_layoutLogged{false};
  * and a JNIEnv belongs to the thread that received it. It never touched one, and now it cannot.
  */
 static jboolean postFrame(void* data, int stride, int64_t dataLength,
-                          int width, int height) {
+                          int width, int height, OMTCodec codec = OMTCodec_NV12) {
     OMTMediaFrame frame = {};
 
     auto now = std::chrono::steady_clock::now();
@@ -70,7 +75,7 @@ static jboolean postFrame(void* data, int stride, int64_t dataLength,
     int64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / 100;
 
     frame.Type = OMTFrameType_Video;
-    frame.Codec = OMTCodec_NV12;
+    frame.Codec = codec;
     frame.Width = width;
     frame.Height = height;
     frame.Stride = stride;
@@ -332,12 +337,12 @@ bool admitAndCopyPlanes(JNIEnv* env,
  *  The packer's own capacity gate is what refuses a destination that is too small — the same call,
  *  with the same reason string, that nativeSendFramePlanes has always made. */
 bool packCopy(const PlaneCopy& src, uint8_t* dst, int64_t dstCapacity,
-              omtpack::Result& packed, char* why, int whyCap) {
+              omtpack::Result& packed, char* why, int whyCap, bool allowNv21 = false) {
     omtpack::Plane y{src.y.data(), src.ySize, src.yRowStride, src.yPixelStride};
     omtpack::Plane u{src.uPtr(), src.uSize, src.uRowStride, src.uPixelStride};
     omtpack::Plane v{src.vPtr(), src.vSize, src.vRowStride, src.vPixelStride};
-    return omtpack::packNv12(y, u, v, src.width, src.height, dst, dstCapacity, &packed,
-                             why, whyCap);
+    return omtpack::packSemiPlanar(y, u, v, src.width, src.height, dst, dstCapacity,
+                                   allowNv21, &packed, why, whyCap);
 }
 
 void logLayoutOnce(const PlaneCopy& src, const omtpack::Result& packed) {
@@ -372,7 +377,7 @@ bool encodeAndPostSlot(RingSlot& slot) {
     omtpack::Result packed{};
     char why[256] = {};
     if (!packCopy(slot.copy, slot.packed.data(), (int64_t)slot.packed.size(), packed,
-                  why, static_cast<int>(sizeof(why)))) {
+                  why, static_cast<int>(sizeof(why)), /*allowNv21=*/true)) {
         LOGE("Frame %llu refused before packing: %s (y: row=%d pix=%d size=%d; u: row=%d pix=%d "
              "size=%d; v: row=%d pix=%d size=%d; %dx%d)",
              slot.seq, why, slot.copy.yRowStride, slot.copy.yPixelStride, slot.copy.ySize,
@@ -384,7 +389,8 @@ bool encodeAndPostSlot(RingSlot& slot) {
     }
     logLayoutOnce(slot.copy, packed);
     const jboolean sent = postFrame(slot.packed.data(), packed.stride, packed.dataLength,
-                                    slot.copy.width, slot.copy.height);
+                                    slot.copy.width, slot.copy.height,
+                                    packed.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12);
     if (sent == JNI_TRUE) g_ringDelivered.fetch_add(1);
     return sent == JNI_TRUE;
 }
@@ -508,6 +514,7 @@ Java_net_sourceforge_opencamera_OMTSender_nativeInit(
         LOGE("Failed to create OMT sender");
         return JNI_FALSE;
     }
+    if (g_gpuEncode) omt_send_set_gpu_encode(g_sender, 1);
     
     // Store configuration for frame sending
     g_width = width;
@@ -956,6 +963,39 @@ Java_net_sourceforge_opencamera_OMTSender_nativeGetBytesSent(
     std::lock_guard<std::mutex> lock(g_senderMutex);
     if (g_sender == nullptr) return 0;
     return (jlong)omt_send_get_bytes_sent(g_sender);
+}
+
+/**
+ * Turn the GPU (Vulkan) encode on or off. Applies to the running sender and to the next one created.
+ * The Java side only turns it on for devices that report Vulkan 1.1 (API 24+).
+ */
+JNIEXPORT void JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeSetGpuEncode(
+        JNIEnv* env,
+        jobject /* this */,
+        jboolean enable) {
+
+    std::lock_guard<std::mutex> lock(g_senderMutex);
+    g_gpuEncode = enable == JNI_TRUE;
+    LOGI("JNI: GPU encode %s", g_gpuEncode ? "on" : "off");
+    if (g_sender != nullptr) omt_send_set_gpu_encode(g_sender, g_gpuEncode ? 1 : 0);
+}
+
+/**
+ * Which encoder made the last frame, its timing, and why the GPU is not in use if it is not.
+ */
+JNIEXPORT jstring JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeGetEncodePath(
+        JNIEnv* env,
+        jobject /* this */) {
+
+    char buf[512];
+    buf[0] = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_senderMutex);
+        if (g_sender != nullptr) omt_send_get_encode_path(g_sender, buf, (int)sizeof(buf));
+    }
+    return env->NewStringUTF(buf);
 }
 
 extern int omt_send_get_profile(omt_send_t* instance);

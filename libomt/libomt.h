@@ -76,6 +76,7 @@ typedef enum OMTCodec
     OMTCodec_YUY2 = 0x32595559,
     OMTCodec_BGRA = 0x41524742,
     OMTCodec_NV12 = 0x3231564E,
+    OMTCodec_NV21 = 0x3132564E,
     OMTCodec_YV12 = 0x32315659,
     OMTCodec_UYVA = 0x41565955,
     OMTCodec_P216 = 0x36313250,

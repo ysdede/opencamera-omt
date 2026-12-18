@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
 import android.content.Context;
+import android.preference.PreferenceManager;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -72,6 +73,10 @@ public class OMTStreamingManager {
 
     private boolean isAnnouncing = false; // mDNS is active, device is discoverable
     private boolean isStreaming = false; // Camera frames are being sent
+
+    // GPU encode: what the setting asked for, and what was applied (false on a device without Vulkan 1.1).
+    private boolean gpuEncodeApplied = false;
+    private long lastEncodePathLogMs = 0;
 
     // Streaming parameters
     private int streamWidth;
@@ -149,6 +154,9 @@ public class OMTStreamingManager {
 
             // Set device information for handshake
             omtSender.setSenderInfo(android.os.Build.MODEL, android.os.Build.MANUFACTURER);
+
+            // GPU (Vulkan) encode, when the setting is on and the device can run it.
+            applyGpuEncodePreference();
 
             // Register mDNS service (with frequent announcements)
             if (!registerService(6400, name)) {
@@ -335,6 +343,36 @@ public class OMTStreamingManager {
      */
     public int getProfile() {
         return omtSender != null ? omtSender.getProfile() : 0;
+    }
+
+    /**
+     * Read the "GPU encode" setting and hand it to the native sender. Safe to call at any time: the
+     * native side remembers it for the next sender, and every frame the GPU cannot take is encoded on
+     * the CPU. Only turned on where OMTSender.isGpuEncodeSupported() says the device has Vulkan 1.1.
+     *
+     * @return true when the GPU encode is now requested
+     */
+    public synchronized boolean applyGpuEncodePreference() {
+        boolean wanted = PreferenceManager.getDefaultSharedPreferences(context)
+                .getBoolean(PreferenceKeys.OmtGpuEncodeKey, false);
+        boolean supported = OMTSender.isGpuEncodeSupported(context);
+        boolean apply = wanted && supported;
+        if (wanted && !supported)
+            Log.w(TAG, "GPU encode is on in settings, but this device does not report Vulkan 1.1: encoding on the CPU");
+        if (omtSender != null) {
+            omtSender.setGpuEncode(apply);
+        }
+        if (apply != gpuEncodeApplied)
+            Log.i(TAG, "GPU encode " + (apply ? "on" : "off"));
+        gpuEncodeApplied = apply;
+        return apply;
+    }
+
+    /**
+     * Which encoder made the last frame, its timing, the GPU device and per-path frame counts.
+     */
+    public String getEncodePath() {
+        return omtSender != null ? omtSender.getEncodePath() : "";
     }
 
     /**
@@ -596,6 +634,15 @@ public class OMTStreamingManager {
                                 + " frame(s) (total " + ringDrops + ") — the encode cannot keep up"
                                 + " with " + streamFps + " fps at " + streamWidth + "x" + streamHeight);
                         lastRingDrops = ringDrops;
+                    }
+                    // Which encoder is running and what a frame costs, every 5 s while streaming:
+                    // `adb logcat -s OMTStreamingManager` shows GPU vs CPU and the per-frame times.
+                    long nowMs = android.os.SystemClock.elapsedRealtime();
+                    if (nowMs - lastEncodePathLogMs >= 5000) {
+                        lastEncodePathLogMs = nowMs;
+                        String path = omtSender.getEncodePath();
+                        if (path != null && !path.isEmpty())
+                            Log.i(TAG, "Encode path: " + path);
                     }
                     if (recentDrops > 0) {
                         long totalDropped = omtSender.getFramesDropped();

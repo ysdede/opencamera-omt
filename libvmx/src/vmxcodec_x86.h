@@ -26,12 +26,6 @@
 #include "vmxcodec.h"
 #if defined(X64)
 
-#include "vmxcodec_common.h"
-
-#if defined(__GNUC__)
-#define __lzcnt(t) __builtin_clz(t)
-#endif
-
 #if defined(__linux__) | defined(__APPLE__)
 #include <x86intrin.h>
 #define VMX_BUFFERSWAP(t) __builtin_bswap64(t)
@@ -40,28 +34,33 @@
 #define VMX_BUFFERSWAP(t) _byteswap_uint64(t)
 #endif
 
-// LZCNT and TZCNT are not baseline x86-64: clang only permits them with -mlzcnt / -mbmi
-// (x86-64-v3 territory). The Android x86_64 build compiles this path at SSE4.1 so the library loads
-// on any x86_64 CPU, while the desktop host QA compiles it with -march=haswell where the hardware
-// instructions are present. Rather than raise the shipped floor to the host's ISA, spell the two
-// operations with their exact semantics when the target does not advertise them — the same portable
-// form vmxcodec_arm.h already uses for the shipping arm64 build.
-//
-// The `? : 64` is not decoration: LZCNT(0) and TZCNT(0) are defined to return 64, while
-// __builtin_clzll(0) / __builtin_ctzll(0) are undefined. A bare builtin remap would diverge on an
-// all-zero bit buffer, which is exactly the input a bitstream decoder can reach.
-//
-// Placed AFTER the intrinsic headers and as macros, so they shadow the header's own
-// `static __inline__` definitions rather than colliding with them. Guarded on the target feature,
-// not on the build: vmxcodec_avx2.cpp includes this header too and is compiled with
-// -mavx2 -mlzcnt -mbmi, so there __LZCNT__/__BMI__ are defined and the hardware instructions are
-// kept (that TU is reached only behind VMX_Create's `avx2 && bmi2` gate). The host build, which
-// passes -march=haswell, is unaffected by this block.
-#if defined(__GNUC__) && !defined(__LZCNT__)
-#define __lzcnt64(t) ((t) ? (unsigned long long)__builtin_clzll(t) : 64ull)
+#include "vmxcodec_common.h"
+
+// Portable count-leading-zeros: __lzcnt64/__lzcnt intrinsics require LZCNT
+// (Haswell+/BMI1), so the 128-bit fallback must not rely on them.
+static inline uint64_t VMX_Lzcnt64(uint64_t v)
+{
+#if defined(__GNUC__)
+	return v ? static_cast<uint64_t>(__builtin_clzll(v)) : 64ull;
+#else
+	unsigned long idx = 0;
+	return _BitScanReverse64(&idx, v) ? static_cast<uint64_t>(63 - idx) : 64ull;
 #endif
-#if defined(__GNUC__) && !defined(__BMI__)
-#define _tzcnt_u64(t) ((t) ? (unsigned long long)__builtin_ctzll(t) : 64ull)
+}
+static inline uint32_t VMX_Lzcnt32(uint32_t v)
+{
+#if defined(__GNUC__)
+	return v ? static_cast<uint32_t>(__builtin_clz(v)) : 32u;
+#else
+	unsigned long idx = 0;
+	return _BitScanReverse(&idx, v) ? static_cast<uint32_t>(31 - idx) : 32u;
+#endif
+}
+#if !defined(__LZCNT__) && !defined(__AVX2__)
+#undef __lzcnt64
+#undef __lzcnt
+#define __lzcnt64(t) VMX_Lzcnt64(t)
+#define __lzcnt(t) VMX_Lzcnt32(t)
 #endif
 
 void VMX_BROADCAST_DC_8X8_128(short src, BYTE* dst, int stride, short addVal);
@@ -71,26 +70,47 @@ void VMX_ZIG_INVQUANTIZE_IDCT_8X8_128_16(short* src, unsigned short* matrix, BYT
 void VMX_FDCT_8X8_QUANT_ZIG_128(const BYTE* src, int stride, unsigned short* matrix, short addVal, __m128i* out0, __m128i* out1, __m128i* out2, __m128i* out3, __m128i* out4, __m128i* out5, __m128i* out6, __m128i* out7);
 void VMX_FDCT_8X8_QUANT_ZIG_128_16(const BYTE* src, int stride, unsigned short* matrix, short addVal, __m128i* out0, __m128i* out1, __m128i* out2, __m128i* out3, __m128i* out4, __m128i* out5, __m128i* out6, __m128i* out7);
 void VMX_PlanarToUYVY(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dst, int stride, VMX_SIZE size);
+void VMX_PlanarToUYVY_128(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dst, int stride, VMX_SIZE size);
 void VMX_PlanarToP216(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dstY, int dstStrideY, BYTE* dstUV, int dstStrideUV, VMX_SIZE size);
+void VMX_PlanarToP216_128(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dstY, int dstStrideY, BYTE* dstUV, int dstStrideUV, VMX_SIZE size);
 void VMX_UYVYToPlanar(BYTE* src, int stride, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
+void VMX_UYVYToPlanar_128(BYTE* src, int stride, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_P216ToPlanar(BYTE* srcY, int srcStrideY, BYTE* srcUV, int srcStrideUV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
+void VMX_P216ToPlanar_128(BYTE* srcY, int srcStrideY, BYTE* srcUV, int srcStrideUV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_AToPlanar(BYTE* src, int srcStride, BYTE* adst, int astride, VMX_SIZE size);
 void VMX_A16ToPlanar(BYTE* src, int srcStride, BYTE* adst, int astride, VMX_SIZE size);
 void VMX_PlanarToA(BYTE* asrc, int astride, BYTE* dst, int dstStride, VMX_SIZE size);
 void VMX_PlanarToA16(BYTE* asrc, int astride, BYTE* dst, int dstStride, VMX_SIZE size);
 void VMX_PlanarToYUY2(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dst, int stride, VMX_SIZE size);
+void VMX_PlanarToYUY2_128(BYTE* ysrc, int ystride, BYTE* usrc, int ustride, BYTE* vsrc, int vstride, BYTE* dst, int stride, VMX_SIZE size);
 void VMX_YUY2ToPlanar(BYTE* src, int stride, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
+void VMX_YUY2ToPlanar_128(BYTE* src, int stride, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_NV12ToPlanar(BYTE* srcY, int strideY, BYTE * srcUV, int strideUV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
+void VMX_NV12ToPlanar_128(BYTE* srcY, int strideY, BYTE * srcUV, int strideUV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_YV12ToPlanar(BYTE* srcY, int srcStrideY, BYTE* srcU, int srcStrideU, BYTE* srcV, int srcStrideV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
+void VMX_EncodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+void VMX_EncodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+void VMX_DecodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+void VMX_DecodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
 void VMX_EncodePlaneInternal(VMX_INSTANCE* instance, VMX_PLANE * pPlane, VMX_SLICE_SET* s);
 void VMX_EncodePlaneInternal16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+int VMX_EncodeSliceFromUYVY(VMX_INSTANCE* instance, VMX_SLICE_SET* s, BYTE* src, int srcStride, VMX_SIZE size);
+int VMX_EncodeSliceFromYUY2(VMX_INSTANCE* instance, VMX_SLICE_SET* s, BYTE* src, int srcStride, VMX_SIZE size);
 void VMX_YUV4224ToBGRA(BYTE* pSrcY, int iStrideY, BYTE* pSrcU, int iStrideU, BYTE* pSrcV, int iStrideV, BYTE* pSrcA, int iStrideA, BYTE* pDst, int dstStride, VMX_SIZE sz, const short * colorTable);
+void VMX_YUV4224ToBGRA_128(BYTE* pSrcY, int iStrideY, BYTE* pSrcU, int iStrideU, BYTE* pSrcV, int iStrideV, BYTE* pSrcA, int iStrideA, BYTE* pDst, int dstStride, VMX_SIZE sz, const short * colorTable);
+void VMX_YUV4224ToBGRX(BYTE* pSrcY, int iStrideY, BYTE* pSrcU, int iStrideU, BYTE* pSrcV, int iStrideV, BYTE* pDst, int dstStride, VMX_SIZE sz, const short * colorTable);
+void VMX_YUV4224ToBGRX_128(BYTE* pSrcY, int iStrideY, BYTE* pSrcU, int iStrideU, BYTE* pSrcV, int iStrideV, BYTE* pDst, int dstStride, VMX_SIZE sz, const short * colorTable);
 void VMX_BGRAToYUV4224(BYTE* pSrc, int srcStride, BYTE* pDstY, int iStrideY, BYTE* pDstU, int iStrideU, BYTE* pDstV, int iStrideV, BYTE* pDstA, int iStrideA, VMX_SIZE sz, const ShortRGB * colorTables);
+void VMX_BGRAToYUV4224_128(BYTE* pSrc, int srcStride, BYTE* pDstY, int iStrideY, BYTE* pDstU, int iStrideU, BYTE* pDstV, int iStrideV, BYTE* pDstA, int iStrideA, VMX_SIZE sz, const ShortRGB * colorTables);
 void VMX_DecodePlaneInternal(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
 void VMX_DecodePlaneInternal16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+void VMX_DecodePlanePairInternal(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* sA, VMX_SLICE_SET* sB);
+void VMX_DecodePlanePairInternal16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* sA, VMX_SLICE_SET* sB);
 void VMX_DecodePlanePreviewInternal(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
-void VMX_BGRXToUYVYInternal(BYTE* pSrc, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ShortRGB* colorTables);
-int VMX_BGRXToUYVYConditionalInternal(BYTE* pSrc, BYTE* pSrcPrev, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ShortRGB* colorTables);
+void VMX_BGRXToUYVYInternal(BYTE* pSrc, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec* colorTables);
+void VMX_BGRXToUYVYInternal_128(BYTE* pSrc, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec* colorTables);
+int VMX_BGRXToUYVYConditionalInternal_128(BYTE* pSrc, BYTE* pSrcPrev, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec* colorTables);
+int VMX_BGRXToUYVYConditionalInternal(BYTE* pSrc, BYTE* pSrcPrev, int srcStride, BYTE* pDst, int iStride, VMX_SIZE sz, const ByteBGRXVec* colorTables);
 float VMX_CalculatePSNR_128(BYTE* p1, BYTE* p2, int stride, int bytesPerPixel, VMX_SIZE sz);
 
 #endif

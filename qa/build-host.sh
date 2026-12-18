@@ -391,16 +391,18 @@ PY
 then build_and_run_vmx vs-mutant-saveto-errcodes "$ROOT/qa/vmx-saveto-contract.cpp" "$ROOT/libomt/cpp" "$MV1" fail
 fi
 
-# MV2: CHECKBUFF_SAVE back to the out-of-range pointer comparison. The negative-length probes in
-# part C then pass the bounds check and hand memcpy (size_t)(-8) and (size_t)(-4): ASan, not an
-# assertion. Both loops are probed because the macro is written out twice in VMX_SaveTo.
+# MV2: CHECKBUFF_SAVE back to the remaining-bytes check without the n < 4 floor, which is the form
+# ysdede/libvmx master shipped (fixed there in PR #39). The slice length is uint32_t now, so the AC
+# probe's len == -4 makes len + 4 wrap to exactly 0, the check passes and memcpy is handed
+# (size_t)-4: ASan, not an assertion. (The older `(b + n) > maxB` form no longer discriminates:
+# the unparenthesised macro argument expands to b + len + 4, which lands far past maxB.)
 MV2=$(fresh_copy_vmx mutant-checkbuff)
 if apply_mutant vs-mutant-checkbuff "$MV2/vmxcodec.cpp" <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
 old = "\tif (_need < 4 || _need > _remaining) return 0; \\\n"
 assert s.count(old) == 1, "CHECKBUFF_SAVE remaining-bytes check not found"
-open(p, "w").write(s.replace(old, "\tif ((b + checkNumBytes) > maxB) return 0; \\\n", 1))
+open(p, "w").write(s.replace(old, "\tif ((size_t)(maxB - b) < (size_t)(checkNumBytes)) return 0; \\\n", 1))
 PY
 then build_and_run_vmx vs-mutant-checkbuff "$ROOT/qa/vmx-saveto-contract.cpp" "$ROOT/libomt/cpp" "$MV2" fail
 fi
@@ -440,21 +442,30 @@ build_and_run_codec() { # <name> <test.cpp> <vmx-src-dir> <expect pass|fail>
 
 build_and_run_codec as-fixed "$ROOT/qa/aligned-stride.cpp" "$ROOT/libvmx/src" pass
 
-# The fix removed wholesale: the three files it touches, taken from the commit this branch sits on.
-# The predicate revert cannot be done in-place in the header alone — VMX_FreeAlignedStrideBuffer
-# changed signature, so its callers have to revert with it or the mutant just fails to build.
-# Pinned to d2ab8ca8 — the commit the aligned-stride fix (cc4a57a9, PR #20) sat on, i.e. the old
-# tip of fix/omt-input-validation-off-the-desktop. A branch NAME was deletable and absent from
-# fresh clones; this sha is an ancestor of master, so it is always reachable. QA_BASE overrides for
-# A/B experiments — it must name a commit, not a moving ref.
-BASE_A=${QA_BASE:-d2ab8ca8}
-PFV="$SCRATCH/vmx-prefix-aligned"; rm -rf "$PFV"; mkdir -p "$PFV"
-cp "$ROOT"/libvmx/src/*.cpp "$ROOT"/libvmx/src/*.h "$PFV"/
-for f in vmxcodec_common.h vmxcodec_x86.cpp vmxcodec_arm.cpp; do
-  extract_rev_file "$BASE_A" "libvmx/src/$f" "$PFV/$f"
-done
-must_grep "$PFV/vmxcodec_common.h" 'alignedStride != srcStride'
+# The fix removed: every ownership predicate back to stride inequality and the row-tail memset gone.
+# This used to copy vmxcodec_common.h/_x86.cpp/_arm.cpp from d2ab8ca8 (the commit the fix, cc4a57a9
+# PR #20, sat on). Since libvmx was re-vendored from ysdede/libvmx bench/gpu-stack those old files
+# no longer build against the new headers (ByteBGRXVec, the .inc kernels), so the prefix is now
+# rebuilt in place on a fresh copy. VMX_FreeAlignedStrideBuffer keeps its new signature, which has
+# no stride to compare; the copy predicates and the uninitialised tail are what aligned-stride.cpp
+# observes, and MA3 below covers the free predicate on its own.
+PFV=$(fresh_copy_vmx vmx-prefix-aligned)
+if apply_mutant as-prefix "$PFV/vmxcodec_common.h" <<'PY2'
+import sys
+p = sys.argv[1]; s = open(p).read()
+for old, new in [
+    ("\tif (aligned != dstBuffer)\n", "\tif (alignedStride != dstStride)  // PREFIX: the old predicate\n"),
+    ("\tif (aligned != srcBuffer)\n", "\tif (alignedStride != srcStride)  // PREFIX: the old predicate\n"),
+    ("\t\t\tif (alignedStride > rowBytes)\n\t\t\t\tmemset(pDst + rowBytes, 0, (size_t)(alignedStride - rowBytes));\n",
+     "\t\t\t// PREFIX: the tail stays exactly as malloc left it\n"),
+]:
+    assert s.count(old) == 1, "aligned-stride fix anchor not found: " + old
+    s = s.replace(old, new, 1)
+open(p, "w").write(s)
+PY2
+then must_grep "$PFV/vmxcodec_common.h" 'alignedStride != srcStride'
 build_and_run_codec as-prefix "$ROOT/qa/aligned-stride.cpp" "$PFV" fail
+fi
 
 # MA1: ownership predicate back to stride inequality in the copy only — the encoder reads the
 # uninitialised malloc for a stride-padded HAL frame, and the bitstream depends on heap history.
@@ -482,18 +493,15 @@ PY
 then build_and_run_codec as-mutant-no-tail-memset "$ROOT/qa/aligned-stride.cpp" "$MA2" fail
 fi
 
-# MA3: free() unconditionally — the other direction. A width that is already aligned borrows the
-# caller's buffer; freeing it is an ASan death ("not malloc()-ed"), which is why the ownership
-# predicate has to be identity and not "always".
-MA3=$(fresh_copy_vmx mutant-free-always)
-if apply_mutant as-mutant-free-always "$MA3/vmxcodec_common.h" <<'PY'
-import sys
-p = sys.argv[1]; s = open(p).read()
-old = "\tif (aligned != original)\n\t{\n\t\tfree(aligned);\n\t}"
-assert s.count(old) == 1, "Free ownership predicate not found"
-open(p, "w").write(s.replace(old, "\tif (true)  // MUTANT: ownership ignored\n\t{\n\t\tfree(aligned);\n\t}", 1))
-PY
-then build_and_run_codec as-mutant-free-always "$ROOT/qa/aligned-stride.cpp" "$MA3" fail
+# MA3 (free() unconditionally) is retired. Since libvmx was re-vendored from ysdede/libvmx master,
+# the x86 paths this host suite builds no longer call VMX_FreeAlignedStrideBuffer at all, so the
+# mutant survived for the plain reason that nothing here reaches it. Its remaining callers are two
+# ARM chroma paths, which pass the same, unmoved pointer they handed to Create; aligned-stride.cpp
+# does not reach those either, even under qemu-aarch64. The guard below keeps that true: if an x86
+# path starts calling the free helper again, the mutant has something to catch and must come back.
+if grep -q "VMX_FreeAlignedStrideBuffer(" "$ROOT"/libvmx/src/vmxcodec_x86.cpp "$ROOT"/libvmx/src/vmxcodec_avx2.cpp; then
+  mark_harness_err "as-mutant-free-always: an x86 path calls VMX_FreeAlignedStrideBuffer again — restore the MA3 mutant"
+  FAILED+=("as-mutant-free-always(retired-but-reachable)")
 fi
 # ==================================================================================================
 # stop-deadlock: Sender::stop() must not destroy channels while it holds channelsMutex_.
@@ -1713,10 +1721,16 @@ build_tc tc-fixed pass "$ROOT/libvmx/src"
 # launched it is worse than one repeat-run cannot reach.)
 score_run_under tc-fixed-constrained pass tc-fixed taskset -c 0-3
 
+# The prefix is the WHOLE libvmx/src of TC_PREFIX_REV, not two old files dropped into today's tree:
+# since libvmx was re-vendored (master 0664933) the old vmxcodec.cpp no longer builds against the new
+# headers (CreateTasks/ThreadTasks moved), and a prefix that cannot build scores nothing.
 PFTC="$SCRATCH/vmx-prefix-threadcap"; rm -rf "$PFTC"; mkdir -p "$PFTC"
-cp "$ROOT"/libvmx/src/*.cpp "$ROOT"/libvmx/src/*.h "$PFTC"/
-extract_rev_file "$TC_PREFIX_REV" "libvmx/src/vmxcodec.cpp"   "$PFTC/vmxcodec.cpp"   tc-prefix
-extract_rev_file "$TC_PREFIX_REV" "libvmx/src/thread_tasks.h" "$PFTC/thread_tasks.h" tc-prefix
+require_rev "$TC_PREFIX_REV" "libvmx/src for the tc-prefix control"
+TC_PREFIX_FILES=$(git ls-tree --name-only "$TC_PREFIX_REV" libvmx/src/ | grep -E '\.(cpp|h)$')
+[ -n "$TC_PREFIX_FILES" ] || harness_die "no libvmx/src sources at $TC_PREFIX_REV (tc-prefix)"
+for f in $TC_PREFIX_FILES; do
+  extract_rev_file "$TC_PREFIX_REV" "$f" "$PFTC/$(basename "$f")" tc-prefix
+done
 must_grep     "$PFTC/vmxcodec.cpp"   'instance->Tasks = CreateTasks(instance->Threads);' tc-prefix
 must_not_grep "$PFTC/vmxcodec.cpp"   'VMX_AvailableCpuCount'                            tc-prefix
 must_grep     "$PFTC/thread_tasks.h" 'vmx-thread-task-predicate-wait-p0-11'             tc-prefix
