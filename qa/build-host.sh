@@ -1951,6 +1951,31 @@ mutate_jni "$ET7" OMTBridge.cpp \
   "copy the chroma pair apart and lose the address relationship"
 build_et et-mutant-chroma-offset fail "$ET7/OMTBridge.cpp"
 
+# ET8: the gate checked only outside the ring lock, and closed only after the join — the shape the
+# bridge had before E7 existed. A callback that lands while nativeCleanup is draining sees a live
+# sender, finds the encoder already marked stopped, and starts a second encoder thread behind the
+# join — and since startEncoderLocked() resets g_encoderStop, the thread being joined goes back to
+# sleep and nativeCleanup never returns. The scenario hangs (scored red by the timeout) or, on a
+# lucky interleaving, E7a sees the late frames admitted.
+ET8=$(fresh_copy_jni mutant-et-restart-during-stop)
+mutate_jni "$ET8" OMTBridge.cpp \
+  '    if (!g_senderAlive.load(std::memory_order_acquire)) {
+        LOGW("Cannot queue frame: the stream is stopping");
+        return JNI_FALSE;
+    }
+    startEncoderLocked();' \
+  '    startEncoderLocked();   // MUTANT: no re-check under the ring lock' \
+  "drop the under-lock gate re-check"
+mutate_jni "$ET8" OMTBridge.cpp \
+  '    g_senderAlive.store(false, std::memory_order_release);
+
+    // Then stop the encoder thread' \
+  '    // MUTANT: the gate closes after the join, as it used to
+
+    // Then stop the encoder thread' \
+  "close the gate only after the stop"
+build_et et-mutant-restart-during-stop fail "$ET8/OMTBridge.cpp"
+
 
 echo
 if [ "$HARNESS_ERR" -ne 0 ]; then

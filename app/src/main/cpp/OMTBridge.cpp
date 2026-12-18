@@ -483,8 +483,12 @@ Java_net_sourceforge_opencamera_OMTSender_nativeInit(
     // A restarted stream must not inherit the previous stream's encoder thread, its queue, or the
     // frames still sitting in it. Stop and join OUT HERE, before the sender mutex: the encoder thread
     // takes g_senderMutex to post a frame, so joining under it would deadlock (see stopEncoderThread).
-    stopEncoderThread();
+    //
+    // Close the gate BEFORE the stop, not after it: nativeQueueFramePlanes re-checks g_senderAlive
+    // under g_ringMtx, so once stopEncoderThread() has taken that lock no producer can see the old
+    // value and start a fresh encoder thread behind the join (see nativeCleanup).
     g_senderAlive.store(false, std::memory_order_release);   // until this init succeeds, nothing may queue
+    stopEncoderThread();
 
     std::lock_guard<std::mutex> lock(g_senderMutex);
     
@@ -686,6 +690,15 @@ Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
     }
 
     std::lock_guard<std::mutex> lk(g_ringMtx);
+    // The check above is only the fast path. Teardown clears g_senderAlive and THEN takes this lock
+    // to stop the encoder, so reading it again here, under the lock, is what keeps a frame that
+    // arrives during the stop from calling startEncoderLocked() and spawning a new encoder thread
+    // behind the join: a thread nobody joins, a frame counted as refused, and a joinable
+    // std::thread left in a static at exit (std::terminate).
+    if (!g_senderAlive.load(std::memory_order_acquire)) {
+        LOGW("Cannot queue frame: the stream is stopping");
+        return JNI_FALSE;
+    }
     startEncoderLocked();
 
     int idx = -1;
@@ -837,16 +850,19 @@ Java_net_sourceforge_opencamera_OMTSender_nativeCleanup(
         JNIEnv* env,
         jobject /* this */) {
 
-    // INVARIANT 6, in two moves and in this order. First stop the encoder thread and WAIT for it —
-    // no lock held, because the thread is inside encodeAndPostSlot() taking g_senderMutex, and a
-    // join under that mutex would deadlock the app with nothing in the log. The stop drains, so
-    // every frame the camera already handed us still reaches its subscribers.
+    // INVARIANT 6, in three moves and in this order. First close the gate, so a frame that arrives
+    // from now on is refused instead of restarting the encoder thread we are about to join
+    // (nativeQueueFramePlanes re-checks the flag under g_ringMtx, which stopEncoderThread takes next).
+    g_senderAlive.store(false, std::memory_order_release);
+
+    // Then stop the encoder thread and WAIT for it — no lock held, because the thread is inside
+    // encodeAndPostSlot() taking g_senderMutex, and a join under that mutex would deadlock the app
+    // with nothing in the log. The stop drains, so every frame the camera already handed us still
+    // reaches its subscribers: the drain needs g_sender, not g_senderAlive.
     stopEncoderThread();
 
     // Only now is it safe to destroy what it was posting to.
     std::lock_guard<std::mutex> lock(g_senderMutex);
-
-    g_senderAlive.store(false, std::memory_order_release);
     if (g_sender != nullptr) {
         LOGI("Destroying OMT sender");
         omt_send_destroy(g_sender);
