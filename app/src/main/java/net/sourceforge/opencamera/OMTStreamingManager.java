@@ -65,13 +65,19 @@ public class OMTStreamingManager {
 
     private final Context context;
     private final StreamingCallback callback;
-    private OMTSender omtSender;
+    // volatile, and read once into a local by every reader off the main thread: cleanupAnnouncement()
+    // nulls this field on the main thread (or the NsdManager callback thread) while the ImageReader
+    // callback and the 1 s monitor run on backgroundThread. A check-then-use of the field itself
+    // ("omtSender == null ... omtSender.x()") could pass the check and then dereference null.
+    private volatile OMTSender omtSender;
     private ImageReader imageReader;
     private HandlerThread backgroundThread;
     private Handler backgroundHandler;
 
-    private boolean isAnnouncing = false; // mDNS is active, device is discoverable
-    private boolean isStreaming = false; // Camera frames are being sent
+    // Written on the main thread, read on backgroundThread: volatile so a stop is seen by the next
+    // callback instead of whenever the JIT decides to reload the field.
+    private volatile boolean isAnnouncing = false; // mDNS is active, device is discoverable
+    private volatile boolean isStreaming = false; // Camera frames are being sent
 
     // Streaming parameters
     private int streamWidth;
@@ -305,14 +311,16 @@ public class OMTStreamingManager {
      * Get the current number of connected receivers.
      */
     public int getConnectionCount() {
-        return omtSender != null ? omtSender.getConnectionCount() : 0;
+        final OMTSender sender = omtSender;
+        return sender != null ? sender.getConnectionCount() : 0;
     }
 
     /**
      * Get the OMT address for discovery.
      */
     public String getAddress() {
-        return omtSender != null ? omtSender.getAddress() : null;
+        final OMTSender sender = omtSender;
+        return sender != null ? sender.getAddress() : null;
     }
 
     /**
@@ -323,26 +331,29 @@ public class OMTStreamingManager {
      * hidden. Zero across the board when no sender exists.
      */
     public long[] getRingAccounting() {
-        if (omtSender == null) {
+        final OMTSender sender = omtSender;
+        if (sender == null) {
             return new long[] { 0, 0, 0, 0 };
         }
-        return new long[] { omtSender.getRingAdmitted(), omtSender.getRingDelivered(),
-                omtSender.getRingDrops(), omtSender.getRingRefused() };
+        return new long[] { sender.getRingAdmitted(), sender.getRingDelivered(),
+                sender.getRingDrops(), sender.getRingRefused() };
     }
 
     /**
      * Get the current VMX profile ID.
      */
     public int getProfile() {
-        return omtSender != null ? omtSender.getProfile() : 0;
+        final OMTSender sender = omtSender;
+        return sender != null ? sender.getProfile() : 0;
     }
 
     /**
      * Update the current VMX quality level on the fly.
      */
     public void setQuality(int quality) {
-        if (omtSender != null) {
-            omtSender.setQuality(quality);
+        final OMTSender sender = omtSender;
+        if (sender != null) {
+            sender.setQuality(quality);
         }
     }
 
@@ -437,7 +448,8 @@ public class OMTStreamingManager {
      * see OMTSender.queueFramePlanes, and the frame-ring comment in app/src/main/cpp/OMTBridge.cpp.
      */
     private void sendFrame(Image image) {
-        if (omtSender == null || !isStreaming) {
+        final OMTSender sender = omtSender;   // one read: cleanupAnnouncement() may null the field meanwhile
+        if (sender == null || !isStreaming) {
             return;
         }
 
@@ -486,7 +498,7 @@ public class OMTStreamingManager {
         // There is deliberately no ByteBuffer allocated here any more: the native ring slot owns the
         // packed destination, because one frameBuffer reused across frames would let frame N+1's pack
         // overwrite bytes frame N is still handing to the socket.
-        boolean queued = omtSender.queueFramePlanes(
+        boolean queued = sender.queueFramePlanes(
                 yBuffer, yBuffer.limit(), yRowStride, yPlane.getPixelStride(),
                 uBuffer, uBuffer.limit(), uPlane.getRowStride(), uPlane.getPixelStride(),
                 vBuffer, vBuffer.limit(), vPlane.getRowStride(), vPlane.getPixelStride(),
@@ -539,7 +551,11 @@ public class OMTStreamingManager {
             @Override
             public void run() {
                 // Monitor connections while announcing (even if not streaming)
-                if (!isAnnouncing || omtSender == null) {
+                // One read of the field for the whole tick: the main thread can null it between a
+                // null check and the call that follows, and that is a NullPointerException on
+                // backgroundThread, not a quiet no-op.
+                final OMTSender sender = omtSender;
+                if (!isAnnouncing || sender == null) {
                     return;
                 }
 
@@ -562,10 +578,10 @@ public class OMTStreamingManager {
                  * The interval is unchanged (1s); this is one extra native call per tick on the
                  * same thread, and it is what makes the idle announcement as hygienic as a live one.
                  */
-                omtSender.pollStatsForReaping();
+                sender.pollStatsForReaping();
 
                 // Check connection count
-                int count = omtSender.getConnectionCount();
+                int count = sender.getConnectionCount();
                 if (count != lastCount) {
                     lastCount = count;
                     if (callback != null) {
@@ -574,7 +590,7 @@ public class OMTStreamingManager {
                 }
 
                 // Check for quality changes
-                int currentProfile = omtSender.getProfile();
+                int currentProfile = sender.getProfile();
                 if (currentProfile != lastProfile) {
                     if (lastProfile != -1) { // Only notify if it's a change, not the first check
                         if (callback != null) {
@@ -586,11 +602,11 @@ public class OMTStreamingManager {
 
                 // Check for frame drops (only while streaming)
                 if (isStreaming) {
-                    long recentDrops = omtSender.getRecentDropsAndReset();
+                    long recentDrops = sender.getRecentDropsAndReset();
                     // The encoder ring's own drops are a different stall from a network stall: the
                     // camera produced the frame and the encode could not take it in time. Report both
                     // — a delivered rate alone cannot tell them apart, and only one of them is Wi-Fi.
-                    long ringDrops = omtSender.getRingDrops();
+                    long ringDrops = sender.getRingDrops();
                     if (ringDrops > lastRingDrops) {
                         Log.w(TAG, "Encoder ring dropped " + (ringDrops - lastRingDrops)
                                 + " frame(s) (total " + ringDrops + ") — the encode cannot keep up"
@@ -598,11 +614,11 @@ public class OMTStreamingManager {
                         lastRingDrops = ringDrops;
                     }
                     if (recentDrops > 0) {
-                        long totalDropped = omtSender.getFramesDropped();
-                        long totalSent = omtSender.getFramesSent();
+                        long totalDropped = sender.getFramesDropped();
+                        long totalSent = sender.getFramesSent();
                         Log.w(TAG, "Frame drops detected: " + recentDrops + " in last second (total: " +
                                 totalDropped + "/" + totalSent + ", " +
-                                String.format("%.1f%%", omtSender.getDropRatePercent()) + " drop rate)");
+                                String.format("%.1f%%", sender.getDropRatePercent()) + " drop rate)");
                         if (callback != null) {
                             callback.onFramesDropped(recentDrops, totalDropped, totalSent);
                         }

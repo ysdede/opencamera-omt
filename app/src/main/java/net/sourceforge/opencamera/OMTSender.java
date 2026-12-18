@@ -32,7 +32,9 @@ public class OMTSender {
     public static final int QUALITY_MEDIUM = 50; // ~100 Mbps @ 1080p30
     public static final int QUALITY_HIGH = 100; // ~130 Mbps @ 1080p30 (Wired/Wi-Fi 6 only)
 
-    private boolean isInitialized = false;
+    // volatile: cleanup() runs on the main thread while the frame and stats calls come from the
+    // streaming manager's background thread.
+    private volatile boolean isInitialized = false;
 
     // Static block to load native libraries
     static {

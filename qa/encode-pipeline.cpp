@@ -37,6 +37,8 @@
  *     separate buffers would turn every semi-planar device into SeparateStride2 and quietly un-decide
  *     that refusal; the byte output would not change, which is exactly why this case asserts the
  *     refusal and the layout name rather than the pixels alone.
+ *   E7  a frame that arrives while teardown is draining the ring is refused; it may not start a
+ *       second encoder thread behind the join. The frames admitted before teardown still go out.
  *
  * Build + run: bash qa/build-host.sh   (the et-* section, which also runs the mutants and the
  * pre-decoupling control against the OMTBridge.cpp pinned at ET_PREFIX_REV).
@@ -724,6 +726,66 @@ int main() {
                "   [log: " + LOG_SNAPSHOT + "]");
             g_delivered.clear();
         }
+    }
+
+    /* ═════════════ E7: a frame that arrives while teardown is draining the ring ═══════════════
+     * nativeCleanup stops the encoder thread and waits for it to drain. Until this case existed,
+     * g_senderAlive went false only AFTER that join, so a camera callback landing during the drain
+     * saw a live sender, found g_encoderLive already cleared by the stop, and called
+     * startEncoderLocked(): a second encoder thread behind the join, which nobody joined, and a
+     * frame admitted to a stream that was going away. Worse, startEncoderLocked() resets
+     * g_encoderStop to false, so the thread being joined goes back to sleep on g_ringCv and the
+     * join never returns: nativeCleanup hangs for good (seen on the host with gdb: two encoder
+     * threads parked on g_ringCv, nativeCleanup in std::thread::join). On the phone that is a stop
+     * button that freezes the app. The
+     * fix closes the gate before the stop and re-reads it under g_ringMtx. Asserted from outside:
+     * every frame offered after teardown began is refused (E7a), and the frames admitted before it
+     * still go out (E7b) — the drain needs the sender, not the gate. */
+    if (restart("qa-e7")) {
+        qa_stub::encodeDelayUs = 70 * 1000;   // a drain long enough to land frames inside
+        g_record = true;
+        std::vector<Frame> early;
+        early.reserve(3);
+        for (int i = 0; i < 3; ++i) early.emplace_back(20 + i, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+        int earlyAdmitted = 0;
+        for (const Frame& f : early)
+            if (driveQueue(f).verdict == JNI_TRUE) ++earlyAdmitted;
+
+        std::atomic<bool> stopped{false};
+        Stream* s = stream.get();
+        std::thread stopper([s, &stopped] { s->stop(); stopped = true; });
+        // Let nativeCleanup get past its first move. The drain behind it is >= 140 ms of encode.
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Frame late(30, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+        int lateOffered = 0, lateAdmitted = 0;
+        // Capped: on a bridge with the bug, the producer keeps the restarted encoder thread busy and
+        // nativeCleanup can wait on g_senderMutex for as long as frames keep coming (every fake
+        // frame's buffers are also kept alive by the shim). 60 offers outlast the drain by far.
+        while (!stopped.load() && lateOffered < 60) {
+            ++lateOffered;
+            if (driveQueue(late).verdict == JNI_TRUE) ++lateAdmitted;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        stopper.join();
+        g_record = false;
+        qa_stub::encodeDelayUs = 0;
+
+        int earlyDelivered = 0, lateDelivered = 0;
+        for (const Delivered& d : g_delivered) {
+            if (d.index >= 20 && d.index < 23) ++earlyDelivered;
+            if (d.index == 30) ++lateDelivered;
+        }
+        std::printf("      E7: %d/3 admitted before the stop, %d delivered; %d frames offered during "
+                    "the drain, %d admitted, %d delivered\n", earlyAdmitted, earlyDelivered,
+                    lateOffered, lateAdmitted, lateDelivered);
+        ok(lateOffered > 0 && lateAdmitted == 0,
+           "E7a every frame offered while teardown was draining was refused — none restarted the "
+           "encoder thread behind the join (" + std::to_string(lateAdmitted) + " of "
+           + std::to_string(lateOffered) + " admitted)");
+        ok(earlyAdmitted == 3 && earlyDelivered == 3,
+           "E7b the frames admitted before teardown still reached the sender ("
+           + std::to_string(earlyDelivered) + " of " + std::to_string(earlyAdmitted) + ")");
+        g_delivered.clear();
     }
 
     if (stream) stream->stop();
