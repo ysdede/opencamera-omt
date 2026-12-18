@@ -345,7 +345,7 @@ inline bool packSemiPlanar(const Plane& y, const Plane& u, const Plane& v,
         std::memcpy(row, y.data + r * static_cast<int64_t>(y.rowStride), static_cast<size_t>(w));
         if (stride > w) std::memset(row + w, 0, static_cast<size_t>(stride - w));
     }
-    uint8_t* uv = dst + h * stride;
+    uint8_t* uv = dst + h * stride;  // where encodeFrame() will point VMX — do not move it
     bool outNv21 = false;
     if (plan.verbatimU) {
         for (int64_t r = 0; r < chromaRows; ++r) {

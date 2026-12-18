@@ -22,6 +22,9 @@
  *   G7  a library path that does not exist: no GPU, every frame on the CPU, bytes identical, reason named.
  *   G8  a GPU that cannot run GPU entropy coding is refused: camera frames start in RAM, where the GPU
  *       path with CPU entropy coding was measured slower than the CPU encoder in every case.
+ *   G9  NV21 (VU-ordered chroma, 0a956eb's Camera2 fast path): every frame byte-identical to the CPU's
+ *       VMX_EncodeNV21, all on the GPU; and that stream equals the NV12 stream of the same picture with
+ *       each Cb,Cr pair swapped, so a GPU that ignored the NV21 flag could not match it by accident.
  *
  * On a host this normally runs on lavapipe (Mesa's CPU Vulkan). That proves the bytes, not the speed:
  * the timings it prints are not GPU timings and are not reported as such.
@@ -73,13 +76,14 @@ static void fillNv12(std::vector<uint8_t>& buf, int w, int h, int stride, int fr
     }
 }
 
-static MediaFrame makeFrame(std::vector<uint8_t>& buf, int w, int h, int stride, int cs, int flags) {
+static MediaFrame makeFrame(std::vector<uint8_t>& buf, int w, int h, int stride, int cs, int flags,
+                            int codec = Codec::NV12) {
     MediaFrame f{};
     f.data = buf.data();
     f.width = w; f.height = h; f.stride = stride;
     // Exactly what validateFrame() charges for NV12: the last chroma row only `width` bytes long.
     f.dataLength = stride * h + stride * (h / 2 - 1) + w;
-    f.codec = Codec::NV12;
+    f.codec = codec;
     f.frameRateN = 30; f.frameRateD = 1;
     f.aspectRatio = (float)w / (float)h;
     f.flags = flags;
@@ -90,7 +94,8 @@ static MediaFrame makeFrame(std::vector<uint8_t>& buf, int w, int h, int stride,
 
 struct RunResult { int frames = 0; int identical = 0; int firstMismatch = -1; };
 
-static RunResult compare(Sender& cpu, Sender& gpu, int w, int h, int stride, int cs, int flags, int n) {
+static RunResult compare(Sender& cpu, Sender& gpu, int w, int h, int stride, int cs, int flags, int n,
+                         int codec = Codec::NV12) {
     RunResult r;
     std::string why;
     if (!cpu.createEncoder(w, h, 30, cs, why) || !gpu.createEncoder(w, h, 30, cs, why)) {
@@ -100,7 +105,7 @@ static RunResult compare(Sender& cpu, Sender& gpu, int w, int h, int stride, int
     std::vector<uint8_t> buf;
     for (int i = 0; i < n; ++i) {
         fillNv12(buf, w, h, stride, i);
-        MediaFrame f = makeFrame(buf, w, h, stride, cs, flags);
+        MediaFrame f = makeFrame(buf, w, h, stride, cs, flags, codec);
         int a = cpu.encodeFrame(f);
         std::vector<uint8_t> ca(cpu.encodeBuffer_.begin(), cpu.encodeBuffer_.begin() + (a > 0 ? a : 0));
         int b = gpu.encodeFrame(f);
@@ -217,6 +222,42 @@ int main() {
                p.gpuNote.find("GPU entropy") != std::string::npos,
            "G8: no GPU entropy coding: the GPU is refused, CPU encode, identical ('" + p.gpuNote + "')");
         unsetenv("OMT_VMXGPU_QA_NO_GPU_ENTROPY");
+    }
+
+    {
+        const int w = 1920, h = 1080, stride = 1984, n = 20;
+        Sender cpu(cfg("qa-cpu-9", Quality::Default)), gpu(cfg("qa-gpu-9", Quality::Default));
+        gpu.setGpuEncode(true);
+        RunResult r = compare(cpu, gpu, w, h, stride, 709, 0, n, Codec::NV21);
+        EncodePathInfo p = gpu.encodePathInfo();
+        ok(r.frames == n && r.identical == n && p.gpuFrames == n && p.gpuFallbacks == 0,
+           "G9: NV21 1920x1080 stride 1984: " + std::to_string(r.identical) + "/" + std::to_string(n) +
+               " byte-identical to the CPU, " + std::to_string(p.gpuFrames) + " on the GPU");
+
+        // The CPU's NV21 stream must be the NV12 stream of the swapped picture, otherwise the line
+        // above would only prove two encoders agree with each other.
+        Sender a(cfg("qa-cpu-9a", Quality::Default)), b(cfg("qa-cpu-9b", Quality::Default));
+        std::string why;
+        int same = 0;
+        if (a.createEncoder(w, h, 30, 709, why) && b.createEncoder(w, h, 30, 709, why)) {
+            std::vector<uint8_t> buf;
+            for (int i = 0; i < 5; ++i) {
+                fillNv12(buf, w, h, stride, i);
+                std::vector<uint8_t> vu = buf;
+                for (int row = 0; row < h / 2; ++row)
+                    for (int c = 0; c + 1 < w; c += 2)
+                        std::swap(vu[(size_t)stride * h + (size_t)row * stride + c],
+                                  vu[(size_t)stride * h + (size_t)row * stride + c + 1]);
+                MediaFrame f12 = makeFrame(buf, w, h, stride, 709, 0, Codec::NV12);
+                MediaFrame f21 = makeFrame(vu, w, h, stride, 709, 0, Codec::NV21);
+                int x = a.encodeFrame(f12);
+                int y = b.encodeFrame(f21);
+                if (x > 0 && x == y && std::memcmp(a.encodeBuffer_.data(), b.encodeBuffer_.data(), (size_t)x) == 0)
+                    ++same;
+            }
+        }
+        ok(same == 5, "G9: NV21 of the swapped picture encodes to the same bytes as NV12 (" +
+                          std::to_string(same) + "/5)");
     }
 
     std::printf("RESULT: %s (%d failure%s)\n", failures ? "FAIL" : "PASS", failures, failures == 1 ? "" : "s");

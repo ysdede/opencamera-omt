@@ -202,6 +202,7 @@ struct Delivered {
     int index = -1;                 // which frame the test built this one
     void* data = nullptr;           // the destination buffer the frame was packed into
     int dataLength = 0;
+    int codec = 0;                  // the codec the bridge declared for this payload (NV12 or NV21)
     std::vector<uint8_t> bytes;     // the payload, copied at the moment of sending
     std::string stamp;              // log text produced while this frame was in flight
 };
@@ -243,6 +244,7 @@ int omt_send(omt_send_t* instance, OMTMediaFrame* frame) {
         Delivered d;
         d.data = frame->Data;
         d.dataLength = frame->DataLength;
+        d.codec = frame->Codec;
         const size_t logBefore = g_qaLog.size();
         d.bytes.assign(static_cast<uint8_t*>(frame->Data),
                        static_cast<uint8_t*>(frame->Data) + (frame->DataLength > 0 ? frame->DataLength : 0));
@@ -647,14 +649,17 @@ int main() {
 
     /* E6 — the copy preserves the address relationship the packer decides from. */
     {
-        struct ShapeCase { const char* name; fakehal::Shape shape; int chromaRow; };
+        // `nv21`: the bridge sends a VU-backed semi-planar frame as NV21, its chroma copied as the
+        // HAL wrote it (0a956eb); every other shape is interleaved into NV12. The oracle builds NV12,
+        // so for NV21 each Cb,Cr pair of the chroma rows is compared swapped.
+        struct ShapeCase { const char* name; fakehal::Shape shape; int chromaRow; bool nv21; };
         const ShapeCase shapes[] = {
             // VU first: its layout NAME is asserted below, and it is the shape a separate copy of
             // each chroma window would silently re-decide as SeparateStride2.
-            {"E6a semi-planar VU (one allocation, Cr first)", fakehal::Shape::SemiPlanarVU, CHROMA_ROW},
-            {"E6b semi-planar NV12 (one allocation, Cb first)", fakehal::Shape::SemiPlanarUV, CHROMA_ROW},
-            {"E6c separate stride-2 Cb/Cr allocations", fakehal::Shape::SeparateStride2, CHROMA_ROW},
-            {"E6d planar I420 (the emulator's layout)", fakehal::Shape::Planar, 640},
+            {"E6a semi-planar VU (one allocation, Cr first)", fakehal::Shape::SemiPlanarVU, CHROMA_ROW, true},
+            {"E6b semi-planar NV12 (one allocation, Cb first)", fakehal::Shape::SemiPlanarUV, CHROMA_ROW, false},
+            {"E6c separate stride-2 Cb/Cr allocations", fakehal::Shape::SeparateStride2, CHROMA_ROW, false},
+            {"E6d planar I420 (the emulator's layout)", fakehal::Shape::Planar, 640, false},
         };
         for (const auto& s : shapes) {
             if (!restart("qa-e6")) break;
@@ -672,10 +677,21 @@ int main() {
                 oracle::Expected e = expectedBytes(f);
                 if (e.harnessError) { bytes_ok = false; detail = "FIXTURE ERROR: " + e.why; }
                 else if (d.index != f.index) { bytes_ok = false; detail = "the payload carries no frame tag"; }
+                else if (d.codec != (s.nv21 ? (int)OMTCodec_NV21 : (int)OMTCodec_NV12)) {
+                    bytes_ok = false;
+                    detail = std::string("declared the wrong codec, wanted ") + (s.nv21 ? "NV21" : "NV12");
+                }
                 else if ((int)e.bytes.size() != d.dataLength) {
                     bytes_ok = false; detail = "declared " + std::to_string(d.dataLength) + " bytes, geometry wants "
                         + std::to_string(e.bytes.size());
                 } else {
+                    if (s.nv21) {
+                        const size_t chroma0 = (size_t)e.stride * FRAME_H;
+                        for (size_t row = 0; row < (size_t)FRAME_H / 2; ++row)
+                            for (size_t c = 0; c + 1 < (size_t)FRAME_W; c += 2)
+                                std::swap(e.bytes[chroma0 + row * e.stride + c],
+                                          e.bytes[chroma0 + row * e.stride + c + 1]);
+                    }
                     for (size_t b = 0; b < e.bytes.size(); ++b) {
                         if (d.bytes[b] != e.bytes[b]) {
                             bytes_ok = false;
@@ -685,7 +701,8 @@ int main() {
                     }
                 }
             }
-            ok(bytes_ok, std::string(s.name) + ": the delivered NV12 is byte-exact against the oracle"
+            ok(bytes_ok, std::string(s.name) + (s.nv21 ? ": the delivered NV21" : ": the delivered NV12")
+               + " is byte-exact against the oracle"
                + (bytes_ok ? std::string() : "   [" + detail + "]"));
             g_delivered.clear();
         }
