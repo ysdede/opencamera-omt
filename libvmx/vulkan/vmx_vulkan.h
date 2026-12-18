@@ -89,12 +89,47 @@ int VMX_VulkanEncodeNV21FromDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* v
                                          BYTE* dstBitstream, int maxBitstreamLen,
                                          VMX_VulkanTiming* outTiming = nullptr);
 
+// Hybrid 10-bit P216 Encode (4:2:2, 10-bit MSB-aligned in uint16, 4 bytes/pixel):
+// Layout matches VMX_EncodeP216: Y plane at byte 0, interleaved UV plane at strideBytes * height.
+// Bit-exact with VMX_EncodeP216 + VMX_SaveTo for width%16 == 0 and strideBytes >= width * 2.
+int VMX_VulkanEncodeP216FromDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                         VkBuffer srcP216DeviceBuf, uint32_t strideBytes,
+                                         BYTE* dstBitstream, int maxBitstreamLen,
+                                         VMX_VulkanTiming* outTiming = nullptr);
+
+// Hybrid 10-bit PA16 Encode (4:2:2:4 with 10-bit alpha, MSB-aligned in uint16, 6 bytes/pixel):
+// Layout matches VMX_EncodePA16: Y at 0, UV at strideBytes * height, A at 2 * strideBytes * height.
+// Bit-exact with VMX_EncodePA16 + VMX_SaveTo for width%16 == 0 and strideBytes >= width * 2.
+// If outNonOpaque is non-null, receives whether any pixel had 10-bit alpha != 1023.
+int VMX_VulkanEncodePA16FromDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                         VkBuffer srcPA16DeviceBuf, uint32_t strideBytes,
+                                         BYTE* dstBitstream, int maxBitstreamLen,
+                                         bool* outNonOpaque = nullptr,
+                                         VMX_VulkanTiming* outTiming = nullptr);
+
 // Hybrid Decode: CPU VMX_LoadFrom + entropy decode into mapped compact staging -> GPU (InvQuant + IDCT + YUV->BGRA) -> device buffer.
 VMX_ERR VMX_VulkanDecodeToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
                                        const BYTE* srcBitstream, int bitstreamLen,
                                        VkBuffer dstBgraDeviceBuf, uint32_t stridePixels,
                                        bool hasAlpha,
                                        VMX_VulkanTiming* outTiming = nullptr);
+
+// Hybrid 10-bit P216 Decode (4:2:2, 10-bit MSB-aligned in uint16, 4 bytes/pixel):
+// CPU VMX_LoadFrom + entropy decode into mapped compact staging -> GPU (10-bit InvQuant + IDCT + pack) -> device buffer.
+// Layout matches VMX_DecodeP216: Y plane at byte 0, interleaved UV plane at strideBytes * height.
+// Bit-exact with VMX_DecodeP216 for width%16 == 0, strideBytes >= width * 2, and (strideBytes % 4) == 0.
+VMX_ERR VMX_VulkanDecodeP216ToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                           const BYTE* srcBitstream, int bitstreamLen,
+                                           VkBuffer dstP216DeviceBuf, uint32_t strideBytes,
+                                           VMX_VulkanTiming* outTiming = nullptr);
+
+// Hybrid 10-bit PA16 Decode (4:2:2:4 with 10-bit alpha, MSB-aligned in uint16, 6 bytes/pixel):
+// Layout matches VMX_DecodePA16: Y at 0, UV at strideBytes * height, A at 2 * strideBytes * height.
+// Bit-exact with VMX_DecodePA16 for width%16 == 0, strideBytes >= width * 2, and (strideBytes % 4) == 0.
+VMX_ERR VMX_VulkanDecodePA16ToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
+                                           const BYTE* srcBitstream, int bitstreamLen,
+                                           VkBuffer dstPA16DeviceBuf, uint32_t strideBytes,
+                                           VMX_VulkanTiming* outTiming = nullptr);
 
 // Helpers for tests/benchmarks: create/copy device-local BGRA buffers and measure CPU baseline transfer cost.
 bool VMX_VulkanCreateBuffer(VMX_VulkanContext* ctx, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -137,6 +172,13 @@ BYTE* VMX_VulkanEncodeRingMapHostInput(VMX_VulkanEncodeRing* ring, int slotIndex
 bool VMX_VulkanEncodeRingSubmitDeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
                                             int slotIndex, VkBuffer srcBgraDeviceBuf,
                                             uint32_t stridePixels);
+
+// Submit a GPU-resident 10-bit P216 (ring created with hasAlpha=false) or PA16 (hasAlpha=true)
+// device buffer into `slotIndex` (non-blocking). Stride is in bytes (>= width * 2); layout matches
+// VMX_EncodeP216 / VMX_EncodePA16.
+bool VMX_VulkanEncodeRingSubmitP216DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                                int slotIndex, VkBuffer srcP216DeviceBuf,
+                                                uint32_t strideBytes);
 
 // Submit a RAM-resident BGRA/BGRX frame into `slotIndex` (non-blocking; requires enableHostStaging=true).
 // If srcHostPixels != nullptr, copies width*height*4 bytes (or row-by-row when strideBytes > width*4)

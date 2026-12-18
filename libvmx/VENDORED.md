@@ -1,11 +1,13 @@
 # Vendored libvmx
 
 `src/` and `vulkan/` come from ysdede/libvmx
-commit 9d6c89c on master (libvmx PRs #36, #37 and #38: NEON/AVX2 work,
+commit 953dc37 on master (libvmx PRs #36, #37 and #38: NEON/AVX2 work,
 GPU DCT, GPU entropy coding with the zero-run fix for rows of 4096+ pixels,
 single-read input, and CPU entropy on GPUs without 256-thread workgroups;
 #39: the SaveTo negative-slice-length fix; #41: the asynchronous
-`VMX_VulkanEncodeRing` API, which the app does not use yet).
+`VMX_VulkanEncodeRing` API, which the app does not use yet; #42: the BGRX-to-UYVY
+byte-pointer fix; #43: 10-bit P216/PA16 GPU encode and decode, which the camera
+path does not use).
 
 Local changes on top of that commit:
 
