@@ -98,6 +98,7 @@ void VMX_YUY2ToPlanar(BYTE* src, int stride, BYTE* ydst, int ystride, BYTE* udst
 void VMX_NV12ToPlanar(BYTE* srcY, int strideY, BYTE* srcUV, int strideUV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_YV12ToPlanar(BYTE* srcY, int srcStrideY, BYTE* srcU, int srcStrideU, BYTE* srcV, int srcStrideV, BYTE* ydst, int ystride, BYTE* udst, int ustride, BYTE* vdst, int vstride, VMX_SIZE size);
 void VMX_EncodePlaneInternal(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
+int VMX_EncodeSliceChromaFromNV12(VMX_INSTANCE* instance, VMX_SLICE_SET* s, const BYTE* srcUV, int srcStrideUV, bool swapUV);
 void VMX_EncodePlaneInternal16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VMX_SLICE_SET* s);
 int VMX_EncodeSliceFromUYVY(VMX_INSTANCE* instance, VMX_SLICE_SET* s, BYTE* src, int srcStride, VMX_SIZE size);
 int VMX_EncodeSliceFromYUY2(VMX_INSTANCE* instance, VMX_SLICE_SET* s, BYTE* src, int srcStride, VMX_SIZE size);

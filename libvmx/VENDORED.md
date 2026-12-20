@@ -17,6 +17,10 @@ Local changes on top of that commit:
 - `src/vmxcodec.cpp`: `CHECKBUFF_SAVE` is the same check as upstream (#39,
   which came from this app's copy) and keeps the app's longer comment.
   qa/vmx-saveto-contract.cpp C2 covers it under ASan.
+- `src/vmxcodec.cpp`, `vmxcodec_arm.cpp`, `vmxcodec_arm.h`, `vmxcodec_x86.cpp`: libvmx PRs
+  #53 (long zero runs), #54 (faster ARM encode, contains #47, #50 and #51), #56, #58, #59, #60, #63, #64, #65 and #68
+  (more of it) and #57 and #61 (up to 8 threads from 720p on Android), taken before they were merged
+  upstream. #66 and #67 are left out on purpose: they slow down Cortex-A55 cores.
 - `src/thread_tasks.h`: the app's copy (same code as upstream, longer comments)
   with build tag `vmx-thread-task-predicate-wait-p0-13-gpustack`.
 - `src/vmxcodec_common.h`: build tag `vmx-aligned-stride-ownership-p0-13-gpustack`

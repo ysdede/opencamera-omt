@@ -359,6 +359,13 @@ VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_C
 		}
 	}	
 
+#if defined(__ANDROID__)
+	//The table's counts assume desktop cores: 2 threads at 720p and 1080p leave most of a phone idle. Slices are
+	//handed out one at a time, so the little cores help without holding the frame back.
+	if (dimensions.height >= 720 && dimensions.height < 4320 && nthreads > 2)
+		instance->Threads = nthreads < 8 ? static_cast<int>(nthreads) : 8;
+#endif
+
 	//instance->Threads = 1;
 
 	/* Cap the slice fan-out to the CPUs this process can run on (opencamera-omt patch, ee94099).
@@ -1875,6 +1882,21 @@ void VMX_EncodeSlices(VMX_INSTANCE* instance, int startIndex, int count)
 				{
 					VMX_SLICE_SET* s = instance->Slices[i];
 					const bool d = directY && s->PixelSize.height == VMX_SLICE_HEIGHT;
+#if defined(ARM64)
+					if (d && s->PixelSize.width == y.Stride)
+					{
+						// Y comes first in the slice streams, so encode it before the chroma.
+						VMX_EncodePlane(instance, &yd, s);
+						if (VMX_EncodeSliceChromaFromNV12(instance, s, instance->ImageDataU + (i * sliceStrideU), instance->ImageStrideU, swapUV)) continue;
+						VMX_NV12ToPlanar(nullptr, 0,
+							instance->ImageDataU + (i * sliceStrideU), instance->ImageStrideU, nullptr, 0,
+							cu.Data + s->Offset[swapUV ? 2 : 1], cu.Stride,
+							cv.Data + s->Offset[swapUV ? 1 : 2], cv.Stride, s->PixelSize);
+						VMX_EncodePlane(instance, &u, s);
+						VMX_EncodePlane(instance, &v, s);
+						continue;
+					}
+#endif
 					VMX_NV12ToPlanar(instance->ImageData + (i * sliceStride), instance->ImageStride,
 						instance->ImageDataU + (i * sliceStrideU), instance->ImageStrideU,
 						d ? nullptr : y.Data + s->Offset[0], y.Stride,
