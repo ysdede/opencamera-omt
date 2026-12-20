@@ -28,13 +28,13 @@
 #include <vector>
 #include "thread_tasks.h"
 #include <thread>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <iostream>
 #include <fstream>
-#if defined(__linux__) || defined(__ANDROID__)
-#include <sched.h>   // sched_getaffinity / CPU_COUNT: how many CPUs this process may run on
-#endif
 
 #if defined(X64)
 #include "vmxcodec_x86.h"
@@ -242,28 +242,21 @@ static int VMX_CalculateBitrate(int targetMbps, bool min)
 	return (int)t;
 }
 
-/*
- * How many CPUs can this process actually run on right now? (opencamera-omt patch, ee94099)
- *
- * std::thread::hardware_concurrency() answers "how many CPUs are online", which includes cores this
- * process will never be scheduled on (a cpuset-restricted process, or an Android app whose
- * background work the scheduler parks on the little cores). The affinity mask is the number that
- * describes what can run; hardware_concurrency() is the fallback where there is no affinity API.
- */
-static int VMX_AvailableCpuCount()
+//How many CPUs this process may run on. hardware_concurrency() counts the CPUs that are online, which
+//includes ones a cpuset or an affinity mask keeps the process off (containers, Android background work).
+static int VMX_RunnableCpuCount()
 {
 #if defined(__linux__) || defined(__ANDROID__)
 	cpu_set_t set;
 	CPU_ZERO(&set);
 	if (sched_getaffinity(0, sizeof(set), &set) == 0)
 	{
-		int n = CPU_COUNT(&set);
-		if (n >= 1)
-			return n;
+		const int n = CPU_COUNT(&set);
+		if (n >= 1) return n;
 	}
 #endif
-	unsigned n = std::thread::hardware_concurrency();
-	return n > 0 ? (int)n : 1;   // 0 means "could not determine" — never fan out to zero tasks
+	const unsigned n = std::thread::hardware_concurrency();
+	return n > 0 ? static_cast<int>(n) : 1;
 }
 
 VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_COLORSPACE colorSpace)
@@ -359,26 +352,20 @@ VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_C
 		}
 	}	
 
-#if defined(__ANDROID__)
-	//The table's counts assume desktop cores: 2 threads at 720p and 1080p leave most of a phone idle. Slices are
-	//handed out one at a time, so the little cores help without holding the frame back.
-	if (dimensions.height >= 720 && dimensions.height < 4320 && nthreads > 2)
-		instance->Threads = nthreads < 8 ? static_cast<int>(nthreads) : 8;
+	const int runnable = VMX_RunnableCpuCount();
+#if defined(ARM64) || defined(__ANDROID__)
+	//The table's counts assume desktop cores: 2 threads at 720p and 1080p leave most of a phone or an ARM
+	//board idle and miss frames. Slices are handed out one at a time, so little cores help without holding
+	//the frame back. Use one thread per core, up to 8.
+	if (dimensions.height >= 720 && dimensions.height < 4320 && runnable > instance->Threads)
+		instance->Threads = runnable < 8 ? runnable : 8;
 #endif
+	//Never fan out to more CPUs than this process may run on: the frame waits for its slowest task, and
+	//tasks beyond that number only wait for a core. The bitstream does not depend on the count.
+	if (instance->Threads > runnable) instance->Threads = runnable;
+	if (instance->Threads < 1) instance->Threads = 1;
 
 	//instance->Threads = 1;
-
-	/* Cap the slice fan-out to the CPUs this process can run on (opencamera-omt patch, ee94099).
-	 * Only the task fan-out changes: SliceCount and each task's slice range stay as the codec
-	 * computed them, so the bitstream is unchanged (qa/vmx-thread-cap.cpp checks this). Clamped to
-	 * >= 1 because the encoder divides by it. */
-	{
-		int runnable = VMX_AvailableCpuCount();
-		if (runnable < 1) runnable = 1;
-		if (instance->Threads > runnable) instance->Threads = runnable;
-		if (instance->Threads < 1) instance->Threads = 1;
-	}
-
 	instance->Tasks = CreateTasks(instance->Threads);
 
 	//128bit SIMD
@@ -585,15 +572,10 @@ VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_C
 
 #define CHECKBUFF_SAVE(checkNumBytes) \
 { \
-	/* P0 #10 (from the desktop vendored copy): the old form was \
-	   `if ((b + checkNumBytes) > maxB) return 0;`. Two problems. It FORMS the out-of-range \
-	   pointer b+n before comparing it, which is undefined as soon as n points past the end of \
-	   the caller's buffer; and it is a check that a hostile or corrupted n wins outright — n \
-	   negative puts b+n BELOW maxB, the check passes, and the memcpy that follows is handed \
-	   (size_t)(negative) as a length. Compare the bytes that are left instead, and refuse an n \
-	   that cannot be a real write: the slice loops below pass `4 + len`, so anything under 4 \
-	   is either a negative length or a length that wrapped in 32 bits on the way here. \
-	   maxB >= b holds because VMX_SaveTo() rejects maxLen <= 0 before the first use. */ \
+	/* Compare the bytes that are left, never form b + n: the old `(b + n) > maxB` \
+	   built an out-of-range pointer. Also refuse n < 4: the slice loops pass len + 4, \
+	   so anything under 4 is a negative or wrapped slice length, and letting it through \
+	   hands memcpy (size_t)(negative). maxB >= b holds because maxLen <= 0 is refused. */ \
 	const long long _remaining = (long long)(maxB - b); \
 	const long long _need = (long long)(checkNumBytes); \
 	if (_need < 4 || _need > _remaining) return 0; \

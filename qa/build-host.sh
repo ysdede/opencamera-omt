@@ -1742,12 +1742,8 @@ TC1=$(fresh_copy_vmx mutant-no-thread-cap)
 if apply_mutant tc-mutant-no-thread-cap "$TC1/vmxcodec.cpp" <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
-old = ("\t{\n"
-       "\t\tint runnable = VMX_AvailableCpuCount();\n"
-       "\t\tif (runnable < 1) runnable = 1;\n"
-       "\t\tif (instance->Threads > runnable) instance->Threads = runnable;\n"
-       "\t\tif (instance->Threads < 1) instance->Threads = 1;\n"
-       "\t}\n")
+old = ("\tif (instance->Threads > runnable) instance->Threads = runnable;\n"
+       "\tif (instance->Threads < 1) instance->Threads = 1;\n")
 assert s.count(old) == 1, "the worker-thread cap is not where this tree put it"
 open(p, "w").write(s.replace(old, "\t// MUTANT: the table's number is the number, as it used to be\n", 1))
 PY
@@ -1762,12 +1758,8 @@ TC2=$(fresh_copy_vmx mutant-threads-999)
 if apply_mutant tc-mutant-threads-999 "$TC2/vmxcodec.cpp" <<'PY'
 import sys
 p = sys.argv[1]; s = open(p).read()
-old = ("\t{\n"
-       "\t\tint runnable = VMX_AvailableCpuCount();\n"
-       "\t\tif (runnable < 1) runnable = 1;\n"
-       "\t\tif (instance->Threads > runnable) instance->Threads = runnable;\n"
-       "\t\tif (instance->Threads < 1) instance->Threads = 1;\n"
-       "\t}\n")
+old = ("\tif (instance->Threads > runnable) instance->Threads = runnable;\n"
+       "\tif (instance->Threads < 1) instance->Threads = 1;\n")
 assert s.count(old) == 1, "the worker-thread cap is not where this tree put it"
 open(p, "w").write(s.replace(old, "\tinstance->Threads = 999;   // MUTANT: sabotage the cap\n", 1))
 PY

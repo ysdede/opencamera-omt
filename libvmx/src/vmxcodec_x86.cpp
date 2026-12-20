@@ -1788,7 +1788,9 @@ void VMX_DecodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 			TempBlock[0] += dcPred;
 			dcPred = TempBlock[0];
 
-			validCount = 1;
+			// validCount is set above when an AC code starts in this block. A block
+			// with none is DC only and is filled by the broadcast, the same rule the
+			// AVX2 decoder uses, so both paths decode it the same way.
 			if (validCount)
 			{
 				VMX_ZIG_INVQUANTIZE_IDCT_8X8_128_16(TempBlock, matrix, (BYTE*)pDst, stride, shift);
