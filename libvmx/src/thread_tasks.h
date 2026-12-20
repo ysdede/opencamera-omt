@@ -37,10 +37,10 @@
 // p0-12: the VMX_Create worker-thread cap (min(VMX_BITRATE_TABLE value, CPUs this process may
 // really run on)). Bumped because that change lives in vmxcodec.cpp, which this header is pulled
 // into — so a libvmx.so that still says p0-11 was linked from stale objects.
-// p0-13: libvmx re-vendored from ysdede/libvmx master (953dc37); this file and the thread
+// p0-13: libvmx re-vendored from ysdede/libvmx master (cddae5f); this file and the thread
 // cap are kept as the app had them.
-// p0-14: re-vendored from master 002be78. The thread cap is upstream's now (libvmx #61).
-// p0-15: re-vendored from master 67557df (libvmx #71).
+// p0-14: re-vendored from master 5378149. The thread cap is upstream's now (libvmx #61).
+// p0-15: re-vendored from master b7e31bb (libvmx #71).
 __attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-15-neon";
 
 struct ThreadTask

@@ -1,7 +1,7 @@
 # Vendored libvmx
 
 `src/` and `vulkan/` come from ysdede/libvmx
-commit 67557df on master (libvmx PRs #36, #37 and #38: NEON/AVX2 work,
+commit b7e31bb on master (libvmx PRs #36, #37 and #38: NEON/AVX2 work,
 GPU DCT, GPU entropy coding with the zero-run fix for rows of 4096+ pixels,
 single-read input, and CPU entropy on GPUs without 256-thread workgroups;
 #39: the SaveTo negative-slice-length fix; #41: the asynchronous
@@ -10,6 +10,9 @@ byte-pointer fix; #43: 10-bit P216/PA16 GPU encode and decode, which the camera
 path does not use; #55, #61, #70 and #71: faster ARM encode and decode, the fix for very
 long zero runs, up to 8 threads from 720p on ARM, and a thread cap at the CPUs this
 process may run on; #48: NEON BGRA conversion, which the camera path does not use).
+
+ysdede/libvmx was published again on 2026-12-20 with new commit ids. The ids here are the new
+ones. The PR numbers are from the repository before that, also in the comments of this copy.
 
 Local changes on top of that commit:
 
