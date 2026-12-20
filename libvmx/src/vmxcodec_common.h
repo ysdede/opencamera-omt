@@ -666,7 +666,7 @@ inline void VMX_CreateAlignedStrideBuffer(BYTE* src, int srcStride, VMX_SIZE src
 }
 // Build marker for QA: `strings libvmx.so | grep vmx-aligned-stride-ownership` proves the NDK
 // compiled this header into the shipped library rather than reusing a stale object.
-__attribute__((used)) static const char VMX_AlignedStrideBuildTag[] = "vmx-aligned-stride-ownership-p0-15-neon";
+__attribute__((used)) static const char VMX_AlignedStrideBuildTag[] = "vmx-aligned-stride-ownership-p0-16-neon";
 
 inline void VMX_CopyFromAlignedStrideBufferAndFree(BYTE* aligned, int alignedStride, BYTE* dstBuffer, int dstStride, VMX_SIZE dstSize, int bytesPerPixel)
 {
