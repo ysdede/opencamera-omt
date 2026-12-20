@@ -2,7 +2,7 @@
  * aligned-stride.cpp — proves the libvmx aligned-stride helpers act on the buffers they actually
  * own, and that the row tail the SIMD block loader reads past the last pixel is initialised.
  * (P0 #12, ported from the desktop vendored copy at
- *  nodos-yded-linux/plugins/yd.net.ompout/vendor/libvmx/src/vmxcodec_common.h.)
+ *  desktop-app/vendor/libvmx/src/vmxcodec_common.h.)
  *
  * Why this exists: VMX_CreateAlignedStrideBuffer() mallocs iff (width % alignment) — the caller's
  * stride plays no part in that decision. VMX_CopyToAlignedStrideBuffer(), VMX_FreeAlignedStrideBuffer()

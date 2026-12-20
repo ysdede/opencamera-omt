@@ -1,7 +1,7 @@
 # Dossier: Android camera-format & colour-space robustness for the opencamera-omt OMT sender
 
-Repo: /home/reality/omt-src/opencamera-omt (Android OMT sender; fork of Open Camera).
-Counterpart: /home/reality/nodos-yded-linux/plugins/yd.net.ompout/vendor/libomtcpp (desktop vendored copy).
+Repo: /home/user/omt-src/opencamera-omt (Android OMT sender; fork of Open Camera).
+Counterpart: desktop-app/vendor/libomtcpp (desktop vendored copy).
 We own the source of libvmx/libomt and their ports — cross-platform buildability is in our control.
 Date: 2026-10-15.
 
@@ -54,7 +54,7 @@ on branch `fix/omt-bridge-planar-yuv`; do not duplicate that fix — your job is
 - What actually blocks a second ABI is `app/src/main/cpp/CMakeLists.txt:17-20`: the `vmx` target is
   hard-wired to `${LIBVMX_DIR}/src/vmxcodec.cpp` + `${LIBVMX_DIR}/src/vmxcodec_arm.cpp` compiled with
   `-DARM64`. An x86_64 build needs the x86 sources instead (`vmxcodec_x86.cpp`, `vmxcodec_avx2.cpp` —
-  both exist in `libvmx/src/` and are exactly what the desktop/nodos host QA compiles and runs on x86),
+  both exist in `libvmx/src/` and are exactly what the desktop host QA compiles and runs on x86),
   plus the `-DARM64` define and any NEON/sse2neon assumptions made conditional on `ANDROID_ABI`.
   So the cross-platform task is a CMake/ABI task, not a source-availability task.
 
@@ -103,7 +103,7 @@ Read the actual files (cite `file:line` for every claim; if you cannot verify so
    - a device-matrix test plan we can run without a lab: what the emulator can and cannot prove
      (it has no real HAL), and which claims require a physical device — say plainly which is which;
    - cross-platform buildability: building libvmx/libomt from source for arm64-v8a AND x86_64 (the x86
-     encoder path already compiles and runs in the desktop/nodos host QA), removing the committed
+     encoder path already compiles and runs in the desktop host QA), removing the committed
      prebuilt .so dependency, and what CI gate proves the two ABIs are actually the same source.
    Each task: what to change (file/function), the test that must go RED before the change and GREEN
    after, the anti-vacuity condition (what would make the test pass even with the fix absent — we have

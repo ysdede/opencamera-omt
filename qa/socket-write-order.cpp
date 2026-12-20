@@ -3,7 +3,7 @@
  * the write is bounded as a whole, and that a failed write takes the channel down before anyone
  * else can put bytes on the stream.
  * (P0 #7, ported from the desktop vendored copy at
- *  nodos-yded-linux/plugins/yd.net.ompout/vendor/libomtcpp/src/OMTChannel.cpp — sendAllPoll and
+ *  desktop-app/vendor/libomtcpp/src/OMTChannel.cpp — sendAllPoll and
  *  the sendSocketMutex_ in sendMetadataSync/sendAllBlocking.)
  *
  * Why this exists: Channel declared queueMutex_ and nothing else. sendMetadataSync runs on the

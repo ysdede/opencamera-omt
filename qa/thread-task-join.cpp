@@ -2,7 +2,7 @@
  * thread-task-join.cpp — proves ThreadTask::Join() reports completion only when the queued work
  * has actually run, and that tearing the pool down cannot lose its wakeup.
  * (P0 #11 Join half, ported from the desktop vendored copy at
- *  nodos-yded-linux/plugins/yd.net.ompout/vendor/libvmx/src/thread_tasks.h.)
+ *  desktop-app/vendor/libvmx/src/thread_tasks.h.)
  *
  * Why this exists: Join() was
  *

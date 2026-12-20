@@ -45,7 +45,7 @@ constexpr int32_t kMaxControlPayload = 65535;
 /// only if a later send errors, which is the difference between "the viewer hung up" and "the viewer
 /// is a listener with nothing to say".
 ///
-/// Ported from the desktop vendored copy (nodos plugins/yd.net.ompout/vendor/libomtcpp/src/
+/// Ported from the desktop vendored copy (desktop-app/vendor/libomtcpp/src/
 /// OMTChannel.cpp), which has carried this list since 2026-10-13; this side never received it.
 bool IsPeerGoneErrno(int e) {
     switch (e) {

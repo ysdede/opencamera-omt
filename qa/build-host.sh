@@ -82,7 +82,7 @@ mark_harness_err() { echo "  QA HARNESS ERROR: $*"; HARNESS_ERR=1; rc=1; }
 require_rev() { # <rev> <what it captures> — the pinned pre-fix bases are immutable commits; if
                 # this clone cannot see one, the harness is broken and must say so, loudly
   git cat-file -e "$1^{commit}" 2>/dev/null \
-    || harness_die "base revision $1 ($2) is not reachable in this clone — the QA bases are pinned commits, not branch names; fetch the full history (git fetch --unshallow; git fetch origin; git fetch https://github.com/yd-zd/opencamera-omt '+refs/heads/*:refs/remotes/fork/*') and retry"
+    || harness_die "base revision $1 ($2) is not reachable in this clone — the QA bases are pinned commits, not branch names; fetch the full history (git fetch --unshallow; git fetch origin; git fetch https://github.com/ysdede/opencamera-omt '+refs/heads/*:refs/remotes/fork/*') and retry"
 }
 
 extract_rev_file() { # <rev> <path> <dest> [scenario] — `git show ... > f` ALONE leaves an EMPTY f

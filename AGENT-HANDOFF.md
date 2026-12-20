@@ -5,8 +5,7 @@ Audited and improved 2026-10-15 by an autonomous coding agent on a Linux box
 picks this up next: it says what the code does, what was changed, how it was
 verified, **what was not verified**, and what is left.
 
-Branches: `https://github.com/yd-zd/opencamera-omt` (fork; `ysdede/opencamera-omt`
-is the upstream and the reviewing account has no write access to it).
+Branches: `https://github.com/ysdede/opencamera-omt`.
 Top of the stack: **`fix/omt-announcement-truthfulness`** — it contains all 8
 commits below, stacked in dependency order so each one builds on its own.
 
@@ -64,7 +63,7 @@ Things a new agent will otherwise get wrong:
 ## Build & verify (all three, from a clean checkout)
 
 ```bash
-export ANDROID_HOME=/home/reality/android-sdk          # ndk;27.0.12077973, cmake;3.22.1
+export ANDROID_HOME=/home/user/android-sdk          # ndk;27.0.12077973, cmake;3.22.1
 ./gradlew --no-daemon assembleDebug                    # fails if jniLibs/ ever regains a prebuilt
 bash qa/build-host.sh                                  # host ASan/UBSan: fixed / pre-fix / mutants
 ./gradlew --no-daemon --rerun-tasks :app:testDebugUnitTest \
@@ -102,10 +101,10 @@ capture thread under `g_senderMutex`; `SO_SNDBUF` forced off kernel auto-tuning;
 `test_project` intent extra honoured from an exported activity; `MyDebug.LOG`
 ships `true` (fixed in PR #41).
 
-## Relationship to the nodos-yded OMT code
+## Relationship to the desktop OMT code
 
-The same `libomtcpp` / `libvmx` sources are vendored into the nodos
-`yd.net.ompout` plugin (Linux sender + `OmpIn` receiver). **They have diverged** —
+The same `libomtcpp` / `libvmx` sources are vendored into a desktop
+application plugin (Linux sender + `OmpIn` receiver). **They have diverged** —
 `OMTChannel.cpp` is 572 lines there vs 489 here, `OMTSender.cpp` 782 vs 570 — so
 fixes do not propagate themselves:
 

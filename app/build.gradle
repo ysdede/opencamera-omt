@@ -136,7 +136,7 @@ java {
 // assemble, which is what this does.
 //
 // The names produced are identical to before: OpenCameraOMT.apk for release,
-// OpenCameraOMT-<buildType>.apk otherwise — deploy.ps1 and /home/reality/bin/omt-emulator-test.sh
+// OpenCameraOMT-<buildType>.apk otherwise — deploy.ps1 and /home/user/bin/omt-emulator-test.sh
 // look those up. Two differences worth stating:
 //   * the canonical AGP output (app-<variant>.apk) now stays in the directory alongside it, where
 //     the old DSL replaced the name outright; and

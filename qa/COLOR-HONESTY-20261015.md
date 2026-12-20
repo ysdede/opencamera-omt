@@ -1,7 +1,7 @@
 # Encoder colour-space identity and wire-declaration honesty — evidence record
 
 Date: 2026-10-15. Branch: `fix/omt-encoder-colorspace-key` (worktree
-`/home/reality/.hermes/cache/wt-color-honesty`, base `origin/master` = `d9814679`).
+`/home/user/.hermes/cache/wt-color-honesty`, base `origin/master` = `d9814679`).
 Scope: the first of the four parent-verified Astra claims
 (`qa/ANDROID-FORMAT-PLAN-ASTRA-20261015.md`, "encoder reuse ignores colour-space changes") plus the
 declaration-honesty family around it. Files touched: `libomt/cpp/` and `qa/` only.
@@ -184,7 +184,7 @@ Not claimed from the host, device-only:
 
 ## 7. Same defect in the desktop vendored tree — REPORTED, NOT PATCHED
 
-`/home/reality/nodos-yded-linux/plugins/yd.net.ompout/vendor/libomtcpp` (read-only from this branch;
+`desktop-app/vendor/libomtcpp` (read-only from this branch;
 no file was copied in either direction):
 
 * `src/OMTSender.cpp:368-382` — `Sender::createEncoder()` still carries the dimension-only reuse key
