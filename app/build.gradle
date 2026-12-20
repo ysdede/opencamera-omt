@@ -72,6 +72,17 @@ android {
     }
     namespace = 'net.sourceforge.opencamera'
     buildFeatures {
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests.all {
+            // DrawPreview.decimalFormat is initialized once at class load from the default locale,
+            // and TextFormatter.getTimeString() uses Locale.getDefault(). Pin the unit-test JVM to
+            // en-US so locale-sensitive UI formatter tests pass under any host system language.
+            systemProperty 'user.language', 'en'
+            systemProperty 'user.country', 'US'
+        }
     }
     
     // OMT: CMake configuration for native JNI bridge

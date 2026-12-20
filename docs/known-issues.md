@@ -91,6 +91,8 @@ OMT code.
 11. **`MyDebug.LOG = true` ships.** The file's own comment says it should always be
     false in released versions; with it on, capture URIs, file paths and internal
     state go to logcat. (PR #8 flips it, but inside an unrelated security change.)
+    *Fixed in PR #41:* it is `BuildConfig.DEBUG` now, so release builds do not log
+    through it.
 
 12. **`MediaStore.EXTRA_OUTPUT` on the still-image path is unvalidated** — the
     primary arbitrary-file-overwrite vector for an exported capture activity on

@@ -100,7 +100,7 @@ surface; camera error / Home leaves `isStreaming=true` with zero frames; NV12
 assumed for `YUV_420_888` without checking `pixelStride`; encoding happens on the
 capture thread under `g_senderMutex`; `SO_SNDBUF` forced off kernel auto-tuning;
 `test_project` intent extra honoured from an exported activity; `MyDebug.LOG`
-ships `true`.
+ships `true` (fixed in PR #41).
 
 ## Relationship to the nodos-yded OMT code
 
