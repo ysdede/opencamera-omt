@@ -1905,7 +1905,8 @@ mutate_jni "$ET4" OMTBridge.cpp \
   "join the encoder thread under g_senderMutex"
 build_et et-mutant-join-under-sender-lock fail "$ET4/OMTBridge.cpp"
 
-# ET5: one destination buffer for every frame — the shared frameBuffer the ring replaced. The bytes
+# ET5: one destination buffer for every frame — the shared frameBuffer the ring replaced. The frames
+# of this burst need no packing, so the mutant also turns the in-place path off. The bytes
 # still come out right (the encoder is single-threaded), which is precisely why the assertion is on
 # the DESTINATIONS being distinct and not only on the payloads being right.
 ET5=$(fresh_copy_jni mutant-et-shared-dst)
@@ -1920,6 +1921,10 @@ mutate_jni "$ET5" OMTBridge.cpp \
     char why[256] = {};
     if (!packCopy(slot.copy, sharedPacked.data(), (int64_t)sharedPacked.size(), packed,' \
   "pack every frame into one shared buffer"
+mutate_jni "$ET5" OMTBridge.cpp \
+  '    if (!g_gpuEncode && copyIsPacked(slot.copy, inPlace)) {' \
+  '    if (false && copyIsPacked(slot.copy, inPlace)) {   // MUTANT: always pack' \
+  "pack frames that need no packing"
 build_et et-mutant-shared-dst fail "$ET5/OMTBridge.cpp"
 
 # ET6: drop-NEWEST, the policy qa/slow-subscriber.cpp documents the channel queue replacing. Every
@@ -1950,6 +1955,21 @@ mutate_jni "$ET7" OMTBridge.cpp \
         const uintptr_t lo = std::min(ua, va);' \
   "copy the chroma pair apart and lose the address relationship"
 build_et et-mutant-chroma-offset fail "$ET7/OMTBridge.cpp"
+
+# ET9, ET10: the two ways the in-place path can send a frame that is not the packed one. ET9 takes a
+# copy whose chroma rows do not have the luma stride; ET10 forwards the HAL's row padding.
+ET9=$(fresh_copy_jni mutant-et-inplace-stride)
+mutate_jni "$ET9" omtnv12.h \
+  '    if (u.rowStride != y.rowStride || v.rowStride != y.rowStride) return false;' \
+  '    // MUTANT: any chroma stride is good enough' \
+  "send a copy in place whatever its chroma stride is"
+build_et et-mutant-inplace-stride fail "$ET9/OMTBridge.cpp"
+ET10=$(fresh_copy_jni mutant-et-inplace-padding)
+mutate_jni "$ET10" omtnv12.h \
+  '            std::memset(frame + r * stride + w, 0, static_cast<size_t>(stride - w));' \
+  '            (void)r;   // MUTANT: the row padding goes out as the HAL left it' \
+  "leave the row padding in an in-place frame"
+build_et et-mutant-inplace-padding fail "$ET10/OMTBridge.cpp"
 
 # ET8: the gate checked only outside the ring lock, and closed only after the join — the shape the
 # bridge had before E7 existed. A callback that lands while nativeCleanup is draining sees a live

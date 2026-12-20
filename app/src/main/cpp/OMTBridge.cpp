@@ -181,8 +181,11 @@ enum : uint8_t { SlotEmpty = 0, SlotFilling = 1, SlotQueued = 2, SlotBusy = 3 };
  * copy preserves the geometry the packer reads, byte for byte and offset for offset.
  */
 struct PlaneCopy {
-    std::vector<uint8_t> y;        // the luma window, verbatim
-    std::vector<uint8_t> chroma;   // the Cb and Cr windows, at uOff / vOff inside ONE allocation
+    /* The luma window at 0, then the Cb and Cr windows at chromaOff + uOff / vOff. The chroma starts
+     * where a packed frame has it (rowStride * height), so on a semi-planar device with one row
+     * stride this copy is already the frame the encoder reads: omtpack::packedInPlace(). */
+    std::vector<uint8_t> bytes;
+    size_t chromaOff = 0;
     size_t uOff = 0, vOff = 0;
     int ySize = 0, uSize = 0, vSize = 0;
     int yRowStride = 0, yPixelStride = 1;
@@ -190,12 +193,13 @@ struct PlaneCopy {
     int vRowStride = 0, vPixelStride = 1;
     int width = 0, height = 0;
 
-    const uint8_t* uPtr() const { return chroma.data() + uOff; }
-    const uint8_t* vPtr() const { return chroma.data() + vOff; }
+    const uint8_t* yPtr() const { return bytes.data(); }
+    const uint8_t* uPtr() const { return bytes.data() + chromaOff + uOff; }
+    const uint8_t* vPtr() const { return bytes.data() + chromaOff + vOff; }
 
+    /** Forget the frame, keep the bytes: shrinking the vector would zero-fill it on every frame. */
     void clear() {
-        y.clear(); chroma.clear();
-        uOff = vOff = 0;
+        chromaOff = uOff = vOff = 0;
         ySize = uSize = vSize = 0;
         width = height = 0;
     }
@@ -300,9 +304,6 @@ bool admitAndCopyPlanes(JNIEnv* env,
     }
 
     /* ---- the copy itself: exactly the three admitted windows, nothing else ---- */
-    resizeBytes(out.y, (size_t)ySize);
-    std::memcpy(out.y.data(), yp, (size_t)ySize);
-
     /* Do the two chroma windows share bytes? The same strict-interval test planChroma() uses, on the
      * addresses the caller actually handed over. If they do, they are ONE allocation described twice
      * and the copy must be one allocation with the same relative offsets — see the PlaneCopy comment
@@ -310,17 +311,27 @@ bool admitAndCopyPlanes(JNIEnv* env,
     const uintptr_t ua = reinterpret_cast<uintptr_t>(up);
     const uintptr_t va = reinterpret_cast<uintptr_t>(vp);
     const bool sharesBytes = (ua < va + (uintptr_t)vSize) && (va < ua + (uintptr_t)uSize);
+    /* Size the copy once, before anything is written to it. The packed layout is used only when the
+     * luma window really spans `height` rows; any other claim gets the windows back to back, and the
+     * packer names what is wrong with it. */
+    const int64_t packedSize = omtpack::nv12Size(yRowStride, height);
+    const int64_t lumaSize = packedSize < 0 ? -1 : (int64_t)yRowStride * height;
+    const bool packedLayout = lumaSize >= ySize && lumaSize - yRowStride < ySize;
+    out.chromaOff = packedLayout ? (size_t)lumaSize : (size_t)ySize;
+    const size_t chromaBytes = sharesBytes
+        ? (size_t)(std::max(ua + (uintptr_t)uSize, va + (uintptr_t)vSize) - std::min(ua, va))
+        : (size_t)uSize + (size_t)vSize;
+    resizeBytes(out.bytes, std::max(out.chromaOff + chromaBytes, packedLayout ? (size_t)packedSize : 0));
+    std::memcpy(out.bytes.data(), yp, (size_t)ySize);
+    uint8_t* const chroma = out.bytes.data() + out.chromaOff;
     if (sharesBytes) {
         const uintptr_t lo = std::min(ua, va);
-        const uintptr_t hi = std::max(ua + (uintptr_t)uSize, va + (uintptr_t)vSize);
-        resizeBytes(out.chroma, (size_t)(hi - lo));
-        std::memcpy(out.chroma.data(), reinterpret_cast<const void*>(lo), (size_t)(hi - lo));
+        std::memcpy(chroma, reinterpret_cast<const void*>(lo), chromaBytes);
         out.uOff = (size_t)(ua - lo);
         out.vOff = (size_t)(va - lo);
     } else {
-        resizeBytes(out.chroma, (size_t)uSize + (size_t)vSize);
-        std::memcpy(out.chroma.data(), up, (size_t)uSize);
-        std::memcpy(out.chroma.data() + uSize, vp, (size_t)vSize);
+        std::memcpy(chroma, up, (size_t)uSize);
+        std::memcpy(chroma + uSize, vp, (size_t)vSize);
         out.uOff = 0;
         out.vOff = (size_t)uSize;
     }
@@ -338,11 +349,20 @@ bool admitAndCopyPlanes(JNIEnv* env,
  *  with the same reason string, that nativeSendFramePlanes has always made. */
 bool packCopy(const PlaneCopy& src, uint8_t* dst, int64_t dstCapacity,
               omtpack::Result& packed, char* why, int whyCap, bool allowNv21 = false) {
-    omtpack::Plane y{src.y.data(), src.ySize, src.yRowStride, src.yPixelStride};
+    omtpack::Plane y{src.yPtr(), src.ySize, src.yRowStride, src.yPixelStride};
     omtpack::Plane u{src.uPtr(), src.uSize, src.uRowStride, src.uPixelStride};
     omtpack::Plane v{src.vPtr(), src.vSize, src.vRowStride, src.vPixelStride};
     return omtpack::packSemiPlanar(y, u, v, src.width, src.height, dst, dstCapacity,
                                    allowNv21, &packed, why, whyCap);
+}
+
+/** The slot's copy is already a packed frame; see omtpack::packedInPlace(). */
+bool copyIsPacked(PlaneCopy& src, omtpack::Result& packed) {
+    omtpack::Plane y{src.yPtr(), src.ySize, src.yRowStride, src.yPixelStride};
+    omtpack::Plane u{src.uPtr(), src.uSize, src.uRowStride, src.uPixelStride};
+    omtpack::Plane v{src.vPtr(), src.vSize, src.vRowStride, src.vPixelStride};
+    return omtpack::packedInPlace(y, u, v, src.width, src.height,
+                                  src.bytes.data(), (int64_t)src.bytes.size(), &packed);
 }
 
 void logLayoutOnce(const PlaneCopy& src, const omtpack::Result& packed) {
@@ -356,7 +376,8 @@ void logLayoutOnce(const PlaneCopy& src, const omtpack::Result& packed) {
          src.width, src.height);
 }
 
-/** Pack a slot and post it. CALLER MUST NOT HOLD g_senderMutex; this takes it itself. */
+/** Pack a slot, unless its copy is already packed, and post it.
+ *  CALLER MUST NOT HOLD g_senderMutex; this takes it itself. */
 bool encodeAndPostSlot(RingSlot& slot) {
     std::lock_guard<std::mutex> lock(g_senderMutex);
     if (g_sender == nullptr) {
@@ -365,6 +386,17 @@ bool encodeAndPostSlot(RingSlot& slot) {
         LOGW("OMT frame ring: sender is gone; frame %llu was never encoded", slot.seq);
         g_ringPackRefused.fetch_add(1);
         return false;
+    }
+    /* The CPU encoder reads the copy itself when it can. INVARIANT 3 holds: the copy belongs to this
+     * slot, and the producer does not touch it while the slot is Busy. The GPU path keeps packing. */
+    omtpack::Result inPlace{};
+    if (!g_gpuEncode && copyIsPacked(slot.copy, inPlace)) {
+        logLayoutOnce(slot.copy, inPlace);
+        const jboolean posted = postFrame(slot.copy.bytes.data(), inPlace.stride, inPlace.dataLength,
+                                          slot.copy.width, slot.copy.height,
+                                          inPlace.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12);
+        if (posted == JNI_TRUE) g_ringDelivered.fetch_add(1);
+        return posted == JNI_TRUE;
     }
     const int64_t need = omtpack::nv12Size(slot.copy.yRowStride, slot.copy.height);
     if (need < 0) {

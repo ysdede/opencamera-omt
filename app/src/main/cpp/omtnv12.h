@@ -447,6 +447,47 @@ inline int64_t nv12Size(int stride, int height) {
     return h * s + (h / 2) * s;
 }
 
+/**
+ * True when the copied planes already ARE the frame packSemiPlanar() would write, so there is
+ * nothing to pack: one semi-planar chroma allocation, at stride*height after the luma, with the luma
+ * stride. `frame` is the start of the copy (the luma plane) and `capacity` the bytes it owns.
+ *
+ * The chroma windows are judged together, not one by one. Android reports both of them one byte
+ * short of the plane (each ends at its own last sample), which fails uWindowIsTheWholePlane() and
+ * sends the frame through the per-sample loop, although the two windows together hold every byte.
+ *
+ * Only the row tails past `width` are written, with the zeros the packer puts there. On false the
+ * frame is untouched and the caller packs it, which is also where a bad geometry is named.
+ */
+inline bool packedInPlace(const Plane& y, const Plane& u, const Plane& v, int width, int height,
+                          uint8_t* frame, int64_t capacity, Result* out) {
+    const int64_t w = width, h = height, stride = y.rowStride;
+    if (out == nullptr || frame == nullptr || y.data != frame || y.pixelStride != 1) return false;
+    if (width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0 || stride < w) return false;
+    if (u.rowStride != y.rowStride || v.rowStride != y.rowStride) return false;
+    const int64_t total = nv12Size(y.rowStride, height);
+    if (capacity < total || y.size < (h - 1) * stride + w) return false;
+
+    const int64_t chromaRows = h / 2;
+    ChromaPlan plan;
+    if (!planChroma(u, v, w, chromaRows, w / 2, &plan, nullptr, 0)) return false;
+    const bool nv21 = plan.layout == Layout::SemiPlanarVU;
+    if (!nv21 && plan.layout != Layout::InterleavedNV12) return false;
+    if ((nv21 ? v.data : u.data) != frame + stride * h) return false;
+    const int64_t lastSample = (chromaRows - 1) * stride + w - 1;   // bytes up to a window's last sample
+    if (u.size < lastSample || v.size < lastSample) return false;
+
+    if (stride > w) {
+        for (int64_t r = 0; r < h + chromaRows; ++r)
+            std::memset(frame + r * stride + w, 0, static_cast<size_t>(stride - w));
+    }
+    out->stride = y.rowStride;
+    out->dataLength = total;
+    out->layout = plan.layout;
+    out->isNv21 = nv21;
+    return true;
+}
+
 } // namespace omtpack
 
 #endif // OMT_BRIDGE_OMTNV12_H

@@ -654,7 +654,9 @@ int main() {
         // `nv21`: the bridge sends a VU-backed semi-planar frame as NV21, its chroma copied as the
         // HAL wrote it (0a956eb); every other shape is interleaved into NV12. The oracle builds NV12,
         // so for NV21 each Cb,Cr pair of the chroma rows is compared swapped.
-        struct ShapeCase { const char* name; fakehal::Shape shape; int chromaRow; bool nv21; };
+        // `trim` shortens both chroma windows, as Android does: each ends at its own last sample.
+        struct ShapeCase { const char* name; fakehal::Shape shape; int chromaRow; bool nv21;
+                           int yRow = Y_ROW; int trim = 0; };
         const ShapeCase shapes[] = {
             // VU first: its layout NAME is asserted below, and it is the shape a separate copy of
             // each chroma window would silently re-decide as SeparateStride2.
@@ -662,11 +664,21 @@ int main() {
             {"E6b semi-planar NV12 (one allocation, Cb first)", fakehal::Shape::SemiPlanarUV, CHROMA_ROW, false},
             {"E6c separate stride-2 Cb/Cr allocations", fakehal::Shape::SeparateStride2, CHROMA_ROW, false},
             {"E6d planar I420 (the emulator's layout)", fakehal::Shape::Planar, 640, false},
+            // The copy is sent as it is (omtpack::packedInPlace) when it already has the packed
+            // layout. These are the shapes around that decision.
+            {"E6g semi-planar VU, windows ending at their last sample", fakehal::Shape::SemiPlanarVU, CHROMA_ROW, true, Y_ROW, 1},
+            {"E6h semi-planar VU with row padding", fakehal::Shape::SemiPlanarVU, 1344, true, 1344},
+            {"E6i semi-planar NV12 with row padding", fakehal::Shape::SemiPlanarUV, 1344, false, 1344},
+            {"E6j semi-planar NV12, chroma rows wider than luma rows", fakehal::Shape::SemiPlanarUV, 1344, false},
+            {"E6k semi-planar VU, luma rows wider than chroma rows", fakehal::Shape::SemiPlanarVU, CHROMA_ROW, true, 1344},
         };
         for (const auto& s : shapes) {
             if (!restart("qa-e6")) break;
             g_record = true;
-            Frame f(3, s.shape, Y_ROW, s.chromaRow);
+            Frame f(3, s.shape, s.yRow, s.chromaRow);
+            // A window's limit already stops at the allocation; the second one is 1 byte short of it.
+            const bool vu = s.shape == fakehal::Shape::SemiPlanarVU;
+            (vu ? f.img.vTrim : f.img.uTrim) = s.trim;
             QueueResult r = driveQueue(f);
             stream->stop();
             g_record = false;

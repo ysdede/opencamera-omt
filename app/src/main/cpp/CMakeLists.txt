@@ -222,7 +222,10 @@ target_include_directories(omtbridge PRIVATE
     ${LIBOMT_DIR}
 )
 
+# -O3 here too: a debug build otherwise compiles the per-frame copy at -O0, which takes tens of
+# milliseconds per 1080p frame on a phone.
 target_compile_options(omtbridge PRIVATE
+    -O3
     ${OMT_BASELINE_FLAGS}
 )
 
