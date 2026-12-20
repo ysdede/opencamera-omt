@@ -2552,13 +2552,14 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
 
         android.widget.TextView textView = findViewById(R.id.omt_status_text);
         if (textView != null) {
-            if (isStreaming && preview != null) {
+            if (isStreaming && omtStreamingManager != null) {
                 try {
                     textView.setVisibility(View.VISIBLE);
-                    net.sourceforge.opencamera.preview.VideoProfile profile = preview.getVideoProfile();
-                    int width = profile.videoFrameWidth;
-                    int height = profile.videoFrameHeight;
-                    int fps = profile.videoCaptureRate > 0 ? (int) profile.videoCaptureRate : 30;
+                    // Not preview.getVideoProfile(): the camera reopens when a stream starts, and its
+                    // profile is 0x0 until then.
+                    int width = omtStreamingManager.getStreamWidth();
+                    int height = omtStreamingManager.getStreamHeight();
+                    int fps = omtStreamingManager.getStreamFps();
 
                     // Get real-time profile from sender
                     int profileId = omtStreamingManager.getProfile();
