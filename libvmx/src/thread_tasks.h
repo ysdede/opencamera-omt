@@ -40,7 +40,8 @@
 // p0-13: libvmx re-vendored from ysdede/libvmx master (953dc37); this file and the thread
 // cap are kept as the app had them.
 // p0-14: re-vendored from master 002be78. The thread cap is upstream's now (libvmx #61).
-__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-14-neon";
+// p0-15: re-vendored from master 67557df (libvmx #71).
+__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-15-neon";
 
 struct ThreadTask
 {

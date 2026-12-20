@@ -85,6 +85,18 @@ alignas(16) static const int16_t kFdctRowConst[7][8] = {
 	{ 4520, 6270, 5906, 5315, 4520, 5315, 5906, 6270 }, // c7
 };
 
+// Lanes 0-3 of kFdctRowConst in both halves of a vector, for the half row pass: n twice, then
+// the pairs [A|B], [B|A], [c1|c3], [c7|c5], [c3|c7] and [c5|c1].
+alignas(16) static const int16_t kFdctRowHalf[7][8] = {
+	{ 16384, 22725, 21407, 19266, 16384, 22725, 21407, 19266 }, // N
+	{ 21407, 29692, 27969, 25172, 8867, 12299, 11585, 10426 }, // AB
+	{ 8867, 12299, 11585, 10426, 21407, 29692, 27969, 25172 }, // BA
+	{ 22725, 31521, 29692, 26722, 19266, 26722, 25172, 22654 }, // K13
+	{ 4520, 6270, 5906, 5315, 12873, 17855, 16819, 15137 }, // K75
+	{ 19266, 26722, 25172, 22654, 4520, 6270, 5906, 5315 }, // K37
+	{ 12873, 17855, 16819, 15137, 22725, 31521, 29692, 26722 }, // K51
+};
+
 // Zigzag as byte indices into the 8 coefficient vectors of the transposed
 // layout the row pass leaves (vector c holds column c, lane r holds row r):
 // the first 8 entries index vectors 0-3 (bytes 0-63), the last 8 vectors 4-7;
@@ -165,6 +177,11 @@ struct VMX_FdctMatrixNeon
 	// max |r1..r7| <= zeroM and max(r0) - min(r0) <= zeroR (see VMX_AcIsZero). -1 disables it.
 	int zeroM;
 	int zeroR;
+	// The half row pass (VMX_FdctRowQuantHalf) takes a block whose column pass rows 4-7 satisfy
+	// max |rk| <= halfZ[k - 4][*] (-1 disables it), and quantizes with mh: the three rows of m
+	// for rows 0-3 of columns [0|4], [2|6], [1|3] and [5|7], one vector each, rows 64 apart.
+	alignas(16) int16_t halfZ[4][8];
+	alignas(16) uint16_t mh[192];
 };
 
 static inline void VMX_PrepareFdctMatrixNeon(const unsigned short* matrix, VMX_FdctMatrixNeon& prep)
@@ -229,6 +246,37 @@ static inline void VMX_PrepareFdctMatrixNeon(const unsigned short* matrix, VMX_F
 	// Row pass bounds, with s/d the saturated pair sums and differences it starts from:
 	// rows 1-7: |y| <= (4 * 22725 * 2 * M) >> 16, + 1 for the rounding (the largest per-row constant sum is n's);
 	// row 0: |s0 - s1 - s2 + s3| <= 4 R, so |y4| <= R + 1, and y1-y3 and y5-y7 stay below that.
+	// Rows 4-7 alone, per row: lane k of the row pass reads only column pass row k, and its
+	// |y| <= (2 * S * max |rk| + 32768) >> 16, with S the largest sum of |constants| over the
+	// outputs of lane k (4n, 2(A + B) or c1 + c3 + c5 + c7), so no coefficient of row k leaves zero
+	// while max |rk| <= (Tk * 65536 - 1) / (2 * S), Tk the smallest zero bound of row k.
+	for (int k = 4; k < 8; k++)
+	{
+		int Tk = shift ? 32767 : -1;
+		for (int c = 0; c < 8 && Tk >= 0; c++)
+		{
+			const int i = c * 8 + k;
+			const uint32_t recip = prep.m[i + 64];
+			const int n = (int16_t)prep.m[i + 128];
+			const uint64_t lim = (uint64_t)1 << (16 + (n < 0 ? -n : 0));
+			const int64_t t = recip ? (int64_t)((lim + recip - 1) / recip) - (int64_t)prep.m[i] - 1 : 32767;
+			if (t < Tk) Tk = t < 0 ? -1 : (int)t;
+		}
+		int S = 4 * kFdctRowConst[0][k];
+		const int ab = 2 * (kFdctRowConst[1][k] + kFdctRowConst[2][k]);
+		const int odd = kFdctRowConst[3][k] + kFdctRowConst[4][k] + kFdctRowConst[5][k] + kFdctRowConst[6][k];
+		if (ab > S) S = ab;
+		if (odd > S) S = odd;
+		const int z = Tk > 0 ? (int)(((int64_t)Tk * 65536 - 1) / (2 * S)) : -1;
+		for (int l = 0; l < 8; l++) prep.halfZ[k - 4][l] = (int16_t)z;
+	}
+	static const int kHalfCols[4][2] = { { 0, 4 }, { 2, 6 }, { 1, 3 }, { 5, 7 } };
+	for (int v = 0; v < 4; v++)
+		for (int l = 0; l < 8; l++)
+		{
+			const int c = kHalfCols[v][l >> 2];
+			for (int row = 0; row < 3; row++) prep.mh[row * 64 + v * 8 + l] = prep.m[row * 64 + c * 8 + (l & 3)];
+		}
 	prep.zeroM = T > 0 ? (int)(((int64_t)T * 65536 - 1) / 181800) : -1;
 	prep.zeroR = T > 0 ? T - 1 : -1;
 }
@@ -711,6 +759,77 @@ static VMX_FORCEINLINE bool VMX_AcIsZero(const int16x8_t* r, const VMX_FdctMatri
 	return ((int)vmaxvq_s16(m) <= prep.zeroM) & (range <= prep.zeroR);
 }
 
+// The row pass and quantizer (Mag, Centered) for a block whose column pass rows 4-7 quantize to
+// zero in every column (see halfZ): lanes 4-7 of out are then 0. Rows 0-3 travel as half vectors
+// and two outputs share each vector, so every instruction does the work of two in the full pass:
+// a 4x8 transpose leaves [x0|x4], [x2|x6], [x1|x5] and [x3|x7] (x a column, lanes rows 0-3),
+// 64-bit zips pair them as [x0|x1], [x7|x6], [x3|x2] and [x4|x5] for the butterflies, and the
+// outputs come out as [y0|y4], [y2|y6], [y1|y3] and [y5|y7]. The sums are the full pass's.
+template <bool ScaleIsShift, bool DcBias>
+static VMX_FORCEINLINE void VMX_FdctRowQuantHalf(int16x8_t r0, int16x8_t r1, int16x8_t r2, int16x8_t r3,
+	const uint16_t* mh, int16x8_t* out)
+{
+	const int16x8_t t0 = vtrn1q_s16(r0, r1), t1 = vtrn2q_s16(r0, r1);
+	const int16x8_t t2 = vtrn1q_s16(r2, r3), t3 = vtrn2q_s16(r2, r3);
+	const int32x4_t q0 = vtrn1q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2));
+	const int32x4_t q2 = vtrn2q_s32(vreinterpretq_s32_s16(t0), vreinterpretq_s32_s16(t2));
+	const int32x4_t q1 = vtrn1q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3));
+	const int32x4_t q3 = vtrn2q_s32(vreinterpretq_s32_s16(t1), vreinterpretq_s32_s16(t3));
+	const int16x8_t x01 = vreinterpretq_s16_s64(vzip1q_s64(vreinterpretq_s64_s32(q0), vreinterpretq_s64_s32(q1)));
+	const int16x8_t x76 = vreinterpretq_s16_s64(vzip2q_s64(vreinterpretq_s64_s32(q3), vreinterpretq_s64_s32(q2)));
+	const int16x8_t x32 = vreinterpretq_s16_s64(vzip1q_s64(vreinterpretq_s64_s32(q3), vreinterpretq_s64_s32(q2)));
+	const int16x8_t x45 = vreinterpretq_s16_s64(vzip2q_s64(vreinterpretq_s64_s32(q0), vreinterpretq_s64_s32(q1)));
+	const int16x8_t s01 = vqaddq_s16(x01, x76), d01 = vqsubq_s16(x01, x76);
+	const int16x8_t s32 = vqaddq_s16(x32, x45), d32 = vqsubq_s16(x32, x45);
+	const int16x8_t e01 = vaddq_s16(s01, s32), f01 = vsubq_s16(s01, s32);
+
+	const int32x4_t round = vdupq_n_s32(RND_FRW_ROW);
+	const int16x8_t N = vld1q_s16(kFdctRowHalf[0]);
+	const int16x8_t AB = vld1q_s16(kFdctRowHalf[1]), BA = vld1q_s16(kFdctRowHalf[2]);
+	const int16x8_t K13 = vld1q_s16(kFdctRowHalf[3]), K75 = vld1q_s16(kFdctRowHalf[4]);
+	const int16x8_t K37 = vld1q_s16(kFdctRowHalf[5]), K51 = vld1q_s16(kFdctRowHalf[6]);
+
+	const int32x4_t p0 = vaddq_s32(vmull_s16(vget_low_s16(e01), vget_low_s16(N)), round);
+	const int32x4_t p1 = vmull_high_s16(e01, N);
+	int16x8_t y04 = vsubhn_high_s32(vaddhn_s32(p0, p1), p0, p1);
+	if (DcBias) y04 = vaddq_s16(y04, vsetq_lane_s16(16384, vdupq_n_s16(0), 0));
+	const int32x4_t a2 = vmlal_high_s16(vmull_s16(vget_low_s16(f01), vget_low_s16(AB)), f01, AB);
+	const int32x4_t a6 = vmlsl_high_s16(vmull_s16(vget_low_s16(f01), vget_low_s16(BA)), f01, BA);
+	const int16x8_t y26 = vaddhn_high_s32(vaddhn_s32(a2, round), a6, round);
+	int32x4_t a1 = vmull_s16(vget_low_s16(d01), vget_low_s16(K13));
+	int32x4_t a3 = vmull_s16(vget_low_s16(d01), vget_low_s16(K37));
+	int32x4_t a5 = vmull_s16(vget_low_s16(d01), vget_low_s16(K51));
+	int32x4_t a7 = vmull_s16(vget_low_s16(d01), vget_low_s16(K75));
+	a1 = vmlal_high_s16(a1, d01, K13); a3 = vmlsl_high_s16(a3, d01, K37);
+	a5 = vmlsl_high_s16(a5, d01, K51); a7 = vmlsl_high_s16(a7, d01, K75);
+	a1 = vmlal_s16(a1, vget_low_s16(d32), vget_low_s16(K75)); a3 = vmlsl_s16(a3, vget_low_s16(d32), vget_low_s16(K51));
+	a5 = vmlal_s16(a5, vget_low_s16(d32), vget_low_s16(K37)); a7 = vmlsl_s16(a7, vget_low_s16(d32), vget_low_s16(K13));
+	a1 = vmlal_high_s16(a1, d32, K75); a3 = vmlsl_high_s16(a3, d32, K51);
+	a5 = vmlal_high_s16(a5, d32, K37); a7 = vmlal_high_s16(a7, d32, K13);
+	const int16x8_t y13 = vaddhn_high_s32(vaddhn_s32(a1, round), a3, round);
+	const int16x8_t y57 = vaddhn_high_s32(vaddhn_s32(a5, round), a7, round);
+
+	const int16x8_t q04 = VMX_FdctQuantMag<ScaleIsShift>(y04, mh + 0);
+	const int16x8_t q26 = VMX_FdctQuantMag<ScaleIsShift>(y26, mh + 8);
+	const int16x8_t q13 = VMX_FdctQuantMag<ScaleIsShift>(y13, mh + 16);
+	const int16x8_t q57 = VMX_FdctQuantMag<ScaleIsShift>(y57, mh + 24);
+	const int16x4_t z4 = vdup_n_s16(0);
+	const int16x8_t z8 = vdupq_n_s16(0);
+	out[0] = vcombine_s16(vget_low_s16(q04), z4); out[4] = vextq_s16(q04, z8, 4);
+	out[2] = vcombine_s16(vget_low_s16(q26), z4); out[6] = vextq_s16(q26, z8, 4);
+	out[1] = vcombine_s16(vget_low_s16(q13), z4); out[3] = vextq_s16(q13, z8, 4);
+	out[5] = vcombine_s16(vget_low_s16(q57), z4); out[7] = vextq_s16(q57, z8, 4);
+}
+
+// True when rows 4-7 of the column pass pass the bounds of halfZ.
+static VMX_FORCEINLINE bool VMX_RowsHighZero(const int16x8_t* r, const VMX_FdctMatrixNeon& prep)
+{
+	const uint16x8_t big = vorrq_u16(
+		vorrq_u16(vcgtq_s16(vqabsq_s16(r[4]), vld1q_s16(prep.halfZ[0])), vcgtq_s16(vqabsq_s16(r[5]), vld1q_s16(prep.halfZ[1]))),
+		vorrq_u16(vcgtq_s16(vqabsq_s16(r[6]), vld1q_s16(prep.halfZ[2])), vcgtq_s16(vqabsq_s16(r[7]), vld1q_s16(prep.halfZ[3]))));
+	return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(big, 4)), 0) == 0;
+}
+
 // The quantized DC alone, as the row pass computes it: y0 = (n * (s0 + s1 + s2 + s3) + round) >> 16
 // with n = 16384 in row 0 and s the saturated pair sums of the column pass's first row.
 template <bool ScaleIsShift>
@@ -727,7 +846,8 @@ static VMX_FORCEINLINE short VMX_DcOnly(int16x8_t r0, const uint16_t* matrix)
 // in dcq and out untouched, when every AC coefficient is zero.
 // Chroma: 0..255 samples with no addVal (the U and V planes), centered here before the row pass.
 template <bool DupRows, bool ScaleIsShift, bool Mag, bool Centered, bool Chroma>
-static VMX_FORCEINLINE bool VMX_FdctEncode8(const BYTE* src, int stride, const VMX_FdctMatrixNeon& prep, int16x8_t* out, short& dcq, bool tryZero)
+static VMX_FORCEINLINE bool VMX_FdctEncode8(const BYTE* src, int stride, const VMX_FdctMatrixNeon& prep, int16x8_t* out, short& dcq, bool tryZero,
+	bool tryHalf, bool& halfHit)
 {
 	int16x8_t r[8];
 	if (DupRows) VMX_FdctColDup(src, stride, r);
@@ -746,6 +866,12 @@ static VMX_FORCEINLINE bool VMX_FdctEncode8(const BYTE* src, int stride, const V
 	// (16384 * 4 * 16384) >> 16 = 16384 with no rounding change, which DcBias adds back.
 	// r0 stays in -8192..8128, the range luma has, so the 16-bit sums cannot wrap.
 	if (Chroma) r[0] = vsubq_s16(r[0], vdupq_n_s16(8192));
+	if (Mag && (Centered || Chroma) && tryHalf && VMX_RowsHighZero(r, prep))
+	{
+		halfHit = true;
+		VMX_FdctRowQuantHalf<ScaleIsShift, Chroma>(r[0], r[1], r[2], r[3], prep.mh, out);
+		return false;
+	}
 	VMX_FdctRowQuantZig<SHIFT_FRW_ROW, RND_FRW_ROW, ScaleIsShift, false, Mag, Centered || Chroma, Chroma>(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], prep.m, out);
 	return false;
 }
@@ -911,6 +1037,8 @@ static VMX_ARM_NOINLINE void VMX_EncodePlane8Blocks(VMX_INSTANCE* instance, VMX_
 	uint32_t dcZeroRun = 0;
 	int zeroScore = 0;
 	unsigned zeroProbe = 0;
+	int halfScore = 0;
+	unsigned halfProbe = 0;
 
 	for (int y = 0; y < height; y += 8)
 	{
@@ -940,7 +1068,19 @@ static VMX_ARM_NOINLINE void VMX_EncodePlane8Blocks(VMX_INSTANCE* instance, VMX_
 			// when to run it, and a probe every 32 blocks notices when they come back.
 			const bool tryZero = zeroScore >= 0 || ++zeroProbe >= 32;
 			if (tryZero) zeroProbe = 0;
-			const bool zeroAc = VMX_FdctEncode8<DupRows, ScaleIsShift, Mag, Centered, Chroma>(src - 8, stride, fdctMatrix, o, dcq, tryZero);
+			// The half row pass (rows 4-7 of the column pass quantize to zero) pays off where most
+			// blocks pass its test. In noisy content, luma and 4:2:2 chroma, many fail, and the test
+			// and its unpredictable branch then cost more than the passing blocks save, so a score
+			// decides here too. A passing luma block saves more, so it counts twice.
+			const bool tryHalf = halfScore >= 0 || ++halfProbe >= 32;
+			if (tryHalf) halfProbe = 0;
+			bool halfHit = false;
+			const bool zeroAc = VMX_FdctEncode8<DupRows, ScaleIsShift, Mag, Centered, Chroma>(src - 8, stride, fdctMatrix, o, dcq, tryZero, tryHalf, halfHit);
+			if (tryHalf && !zeroAc)
+			{
+				const int score = halfScore + (halfHit ? (Chroma ? 1 : 2) : -1);
+				halfScore = score > 16 ? 16 : score < -16 ? -16 : score;
+			}
 			if (tryZero)
 			{
 				const int score = zeroScore + (zeroAc ? 3 : -1);
