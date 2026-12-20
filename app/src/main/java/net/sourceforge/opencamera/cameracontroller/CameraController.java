@@ -1027,8 +1027,15 @@ public abstract class CameraController {
     public abstract void initVideoRecorderPostPrepare(MediaRecorder video_recorder, boolean want_photo_video_recording)
             throws CameraControllerException;
 
+    public static final int TIMESTAMP_SOURCE_UNKNOWN = 0;  // CLOCK_MONOTONIC / System.nanoTime()
+    public static final int TIMESTAMP_SOURCE_REALTIME = 1; // CLOCK_BOOTTIME / SystemClock.elapsedRealtimeNanos()
+
     public void setOmtStreamingSurface(android.view.Surface surface) {
         // default implementation does nothing
+    }
+
+    public int getSensorTimestampSource() {
+        return TIMESTAMP_SOURCE_UNKNOWN;
     }
 
     public abstract String getParametersString();

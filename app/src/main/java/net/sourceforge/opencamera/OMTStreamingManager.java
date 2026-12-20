@@ -84,6 +84,9 @@ public class OMTStreamingManager {
     private boolean gpuEncodeApplied = false;
     private long lastEncodePathLogMs = 0;
 
+    // Camera2 SENSOR_INFO_TIMESTAMP_SOURCE of the currently active camera (0=UNKNOWN/MONOTONIC, 1=REALTIME/BOOTTIME).
+    private volatile int sensorTimestampSource = OMTSender.TIMESTAMP_SOURCE_UNKNOWN;
+
     // Streaming parameters
     private int streamWidth;
     private int streamHeight;
@@ -160,6 +163,7 @@ public class OMTStreamingManager {
 
             // Set device information for handshake
             omtSender.setSenderInfo(android.os.Build.MODEL, android.os.Build.MANUFACTURER);
+            omtSender.setTimestampSource(sensorTimestampSource);
 
             // GPU (Vulkan) encode, when the setting is on and the device can run it.
             applyGpuEncodePreference();
@@ -239,6 +243,15 @@ public class OMTStreamingManager {
                 return false;
             }
         }
+        final OMTSender activeSender = omtSender;
+        if (activeSender != null) {
+            activeSender.setTimestampSource(sensorTimestampSource);
+            activeSender.notifyStreamRestart();
+        }
+        Log.i(TAG, "Camera capture timestamp source: "
+                + (sensorTimestampSource == OMTSender.TIMESTAMP_SOURCE_REALTIME
+                        ? "REALTIME (CLOCK_BOOTTIME -> CLOCK_MONOTONIC)"
+                        : "UNKNOWN (CLOCK_MONOTONIC)"));
 
         try {
             // Create ImageReader for frame capture
@@ -405,6 +418,21 @@ public class OMTStreamingManager {
         }
     }
 
+    /**
+     * Update the active camera's {@code CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE}.
+     * Called when streaming starts and whenever the camera opens or switches.
+     */
+    public void setSensorTimestampSource(int timestampSource) {
+        int normalized = (timestampSource == OMTSender.TIMESTAMP_SOURCE_REALTIME)
+                ? OMTSender.TIMESTAMP_SOURCE_REALTIME
+                : OMTSender.TIMESTAMP_SOURCE_UNKNOWN;
+        this.sensorTimestampSource = normalized;
+        final OMTSender sender = omtSender;
+        if (sender != null) {
+            sender.setTimestampSource(normalized);
+        }
+    }
+
     // ImageReader listener - processes each available frame
     private int frameCount = 0;
     private final ImageReader.OnImageAvailableListener imageListener = new ImageReader.OnImageAvailableListener() {
@@ -546,11 +574,12 @@ public class OMTStreamingManager {
         // There is deliberately no ByteBuffer allocated here any more: the native ring slot owns the
         // packed destination, because one frameBuffer reused across frames would let frame N+1's pack
         // overwrite bytes frame N is still handing to the socket.
+        long captureTimeNs = image.getTimestamp();
         boolean queued = sender.queueFramePlanes(
                 yBuffer, yBuffer.limit(), yRowStride, yPlane.getPixelStride(),
                 uBuffer, uBuffer.limit(), uPlane.getRowStride(), uPlane.getPixelStride(),
                 vBuffer, vBuffer.limit(), vPlane.getRowStride(), vPlane.getPixelStride(),
-                width, height);
+                width, height, captureTimeNs);
 
         if (!queued) {
             // The native side logs why; this is the tally that keeps a device-wide refusal from

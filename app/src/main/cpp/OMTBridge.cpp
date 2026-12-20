@@ -19,7 +19,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -55,6 +58,142 @@ static int g_frameRateD = 1;
 // clear it on the UI thread while the encoder thread reads it.
 static std::atomic<bool> g_layoutLogged{false};
 
+// Camera2 SENSOR_INFO_TIMESTAMP_SOURCE values.
+// UNKNOWN (0) is documented by Android to share System.nanoTime() (CLOCK_MONOTONIC), which is also
+// the clock base of AudioTimestamp.TIMEBASE_MONOTONIC and std::chrono::steady_clock.
+// REALTIME (1) uses SystemClock.elapsedRealtimeNanos() (CLOCK_BOOTTIME), which differs from
+// CLOCK_MONOTONIC by the accumulated system suspend duration since boot.
+constexpr int OMT_TS_SOURCE_UNKNOWN = 0;
+constexpr int OMT_TS_SOURCE_REALTIME = 1;
+
+static std::atomic<int> g_captureTimestampSource{OMT_TS_SOURCE_UNKNOWN};
+
+// Timestamp conversion and monotonicity state (all guarded by g_senderMutex).
+static int64_t g_bootToMonoOffsetNs = 0;
+static bool g_bootOffsetValid = false;
+static int64_t g_lastTimestampTicks = 0;
+static int64_t g_sessionShiftTicks = 0;
+static bool g_sessionRestartPending = true;
+static unsigned long long g_missingTimestampCount = 0;
+static unsigned long long g_timestampDiscontinuities = 0;
+
+static int64_t monotonicNowNs() {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+    }
+#endif
+    auto duration = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+}
+
+static int64_t boottimeNowNs() {
+#if defined(CLOCK_BOOTTIME)
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+        return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+    }
+#endif
+    return monotonicNowNs();
+}
+
+static int64_t sampleBootToMonoOffsetNs() {
+    int64_t bestSpan = std::numeric_limits<int64_t>::max();
+    int64_t bestOffset = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t m0 = monotonicNowNs();
+        const int64_t b = boottimeNowNs();
+        const int64_t m1 = monotonicNowNs();
+        const int64_t span = (m1 >= m0) ? (m1 - m0) : std::numeric_limits<int64_t>::max();
+        if (span <= bestSpan) {
+            bestSpan = span;
+            const int64_t midMono = m0 + (m1 - m0) / 2;
+            bestOffset = b - midMono;
+        }
+    }
+    return bestOffset;
+}
+
+static void resetTimestampStateLocked() {
+    g_bootToMonoOffsetNs = 0;
+    g_bootOffsetValid = false;
+    g_lastTimestampTicks = 0;
+    g_sessionShiftTicks = 0;
+    g_sessionRestartPending = true;
+    g_missingTimestampCount = 0;
+    g_timestampDiscontinuities = 0;
+}
+
+// Convert a capture timestamp in nanoseconds (or <= 0 when missing) to monotonic 100 ns OMT ticks.
+// CALLER MUST HOLD g_senderMutex.
+static int64_t resolveFrameTimestampTicks(int64_t captureTimeNs,
+                                          int timestampSource,
+                                          bool fromCaptureQueue) {
+    const int64_t nominalStepTicks = (g_frameRateN > 0 && g_frameRateD > 0)
+            ? std::max<int64_t>(1, (static_cast<int64_t>(g_frameRateD) * 10000000LL) / g_frameRateN)
+            : 333333LL;
+
+    if (captureTimeNs <= 0) {
+        if (fromCaptureQueue) {
+            ++g_missingTimestampCount;
+            if (g_missingTimestampCount <= 3 || (g_missingTimestampCount % 100) == 0) {
+                LOGW("Camera frame arrived without a positive capture timestamp (%lld ns); "
+                     "falling back to monotonic clock (%llu occurrence(s))",
+                     (long long)captureTimeNs, g_missingTimestampCount);
+            }
+        }
+        int64_t ticks = monotonicNowNs() / 100;
+        if (g_lastTimestampTicks > 0 && ticks <= g_lastTimestampTicks) {
+            ticks = g_lastTimestampTicks + 1;
+        }
+        g_sessionRestartPending = false;
+        g_lastTimestampTicks = ticks;
+        return ticks;
+    }
+
+    int64_t monoNs = captureTimeNs;
+    if (timestampSource == OMT_TS_SOURCE_REALTIME) {
+        const int64_t liveDiff = boottimeNowNs() - monotonicNowNs();
+        if (!g_bootOffsetValid || g_sessionRestartPending
+                || std::llabs(liveDiff - g_bootToMonoOffsetNs) > 5000000LL) {
+            g_bootToMonoOffsetNs = sampleBootToMonoOffsetNs();
+            g_bootOffsetValid = true;
+        }
+        if (captureTimeNs > g_bootToMonoOffsetNs) {
+            monoNs = captureTimeNs - g_bootToMonoOffsetNs;
+        }
+    }
+
+    const int64_t rawTicks = monoNs / 100;
+    if (g_sessionRestartPending) {
+        g_sessionRestartPending = false;
+        if (g_lastTimestampTicks > 0 && (rawTicks + g_sessionShiftTicks) <= g_lastTimestampTicks) {
+            g_sessionShiftTicks = (g_lastTimestampTicks + nominalStepTicks) - rawTicks;
+            ++g_timestampDiscontinuities;
+            LOGW("Capture timestamp restarted below previous stream timestamp (raw=%lld, last=%lld "
+                 "ticks); shifting session base by +%lld ticks",
+                 (long long)rawTicks, (long long)g_lastTimestampTicks,
+                 (long long)g_sessionShiftTicks);
+        }
+    }
+
+    int64_t ticks = rawTicks + g_sessionShiftTicks;
+    if (g_lastTimestampTicks > 0 && ticks <= g_lastTimestampTicks) {
+        ++g_timestampDiscontinuities;
+        if (g_timestampDiscontinuities <= 3 || (g_timestampDiscontinuities % 100) == 0) {
+            LOGW("Non-monotonic capture timestamp (%lld <= %lld ticks); clamping to %lld "
+                 "(%llu discontinuity/ies)",
+                 (long long)ticks, (long long)g_lastTimestampTicks,
+                 (long long)(g_lastTimestampTicks + 1), g_timestampDiscontinuities);
+        }
+        ticks = g_lastTimestampTicks + 1;
+    }
+
+    g_lastTimestampTicks = ticks;
+    return ticks;
+}
+
 /**
  * Stamp one already-packed NV12 frame and hand it to the sender. Every entry point funnels here
  * so the header the wire carries is built in exactly one place.
@@ -67,12 +206,14 @@ static std::atomic<bool> g_layoutLogged{false};
  * and a JNIEnv belongs to the thread that received it. It never touched one, and now it cannot.
  */
 static jboolean postFrame(void* data, int stride, int64_t dataLength,
-                          int width, int height, OMTCodec codec = OMTCodec_NV12) {
+                          int width, int height, OMTCodec codec = OMTCodec_NV12,
+                          int64_t captureTimeNs = 0,
+                          int timestampSource = OMT_TS_SOURCE_UNKNOWN,
+                          bool fromCaptureQueue = false) {
     OMTMediaFrame frame = {};
 
-    auto now = std::chrono::steady_clock::now();
-    auto duration = now.time_since_epoch();
-    int64_t timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count() / 100;
+    const int64_t timestamp = resolveFrameTimestampTicks(
+            captureTimeNs, timestampSource, fromCaptureQueue);
 
     frame.Type = OMTFrameType_Video;
     frame.Codec = codec;
@@ -192,6 +333,9 @@ struct PlaneCopy {
     int uRowStride = 0, uPixelStride = 1;
     int vRowStride = 0, vPixelStride = 1;
     int width = 0, height = 0;
+    int64_t captureTimeNs = 0;
+    int timestampSource = OMT_TS_SOURCE_UNKNOWN;
+    bool fromCaptureQueue = false;
 
     const uint8_t* yPtr() const { return bytes.data(); }
     const uint8_t* uPtr() const { return bytes.data() + chromaOff + uOff; }
@@ -202,6 +346,9 @@ struct PlaneCopy {
         chromaOff = uOff = vOff = 0;
         ySize = uSize = vSize = 0;
         width = height = 0;
+        captureTimeNs = 0;
+        timestampSource = OMT_TS_SOURCE_UNKNOWN;
+        fromCaptureQueue = false;
     }
 };
 
@@ -394,7 +541,10 @@ bool encodeAndPostSlot(RingSlot& slot) {
         logLayoutOnce(slot.copy, inPlace);
         const jboolean posted = postFrame(slot.copy.bytes.data(), inPlace.stride, inPlace.dataLength,
                                           slot.copy.width, slot.copy.height,
-                                          inPlace.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12);
+                                          inPlace.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12,
+                                          slot.copy.captureTimeNs,
+                                          slot.copy.timestampSource,
+                                          slot.copy.fromCaptureQueue);
         if (posted == JNI_TRUE) g_ringDelivered.fetch_add(1);
         return posted == JNI_TRUE;
     }
@@ -422,7 +572,10 @@ bool encodeAndPostSlot(RingSlot& slot) {
     logLayoutOnce(slot.copy, packed);
     const jboolean sent = postFrame(slot.packed.data(), packed.stride, packed.dataLength,
                                     slot.copy.width, slot.copy.height,
-                                    packed.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12);
+                                    packed.isNv21 ? OMTCodec_NV21 : OMTCodec_NV12,
+                                    slot.copy.captureTimeNs,
+                                    slot.copy.timestampSource,
+                                    slot.copy.fromCaptureQueue);
     if (sent == JNI_TRUE) g_ringDelivered.fetch_add(1);
     return sent == JNI_TRUE;
 }
@@ -558,6 +711,7 @@ Java_net_sourceforge_opencamera_OMTSender_nativeInit(
     g_frameRateN = frameRateN;
     g_frameRateD = frameRateD;
     g_layoutLogged = false;   // the next stream reports the layout its HAL actually gave us
+    resetTimestampStateLocked();
     // A new sender is a new stream: the ring's tally describes THIS sender's life, and a counter
     // carried over from the previous one would blame the new stream for the old stream's stalls.
     g_ringAdmitted = 0;
@@ -638,15 +792,15 @@ Java_net_sourceforge_opencamera_OMTSender_nativeSendFrame(
  * nativeQueueFramePlanes below — an ImageReader callback must never wait for an encode, which is the
  * whole subject of the frame-ring comment above.
  */
-JNIEXPORT jboolean JNICALL
-Java_net_sourceforge_opencamera_OMTSender_nativeSendFramePlanes(
+static jboolean sendFramePlanesImpl(
         JNIEnv* env,
-        jobject /* this */,
         jobject dstBuffer,
         jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
         jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
         jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
-        jint width, jint height) {
+        jint width, jint height,
+        jlong captureTimeNs,
+        bool hasCaptureTimestamp) {
 
     std::lock_guard<std::mutex> lock(g_senderMutex);
 
@@ -679,7 +833,43 @@ Java_net_sourceforge_opencamera_OMTSender_nativeSendFramePlanes(
 
     logLayoutOnce(src, packed);
 
-    return postFrame(dst, packed.stride, packed.dataLength, width, height);
+    return postFrame(dst, packed.stride, packed.dataLength, width, height, OMTCodec_NV12,
+                     captureTimeNs,
+                     g_captureTimestampSource.load(std::memory_order_acquire),
+                     hasCaptureTimestamp);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeSendFramePlanes(
+        JNIEnv* env,
+        jobject /* this */,
+        jobject dstBuffer,
+        jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
+        jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
+        jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
+        jint width, jint height) {
+    return sendFramePlanesImpl(env, dstBuffer,
+                               yBuffer, ySize, yRowStride, yPixelStride,
+                               uBuffer, uSize, uRowStride, uPixelStride,
+                               vBuffer, vSize, vRowStride, vPixelStride,
+                               width, height, 0, false);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeSendFramePlanesTimed(
+        JNIEnv* env,
+        jobject /* this */,
+        jobject dstBuffer,
+        jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
+        jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
+        jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
+        jint width, jint height,
+        jlong captureTimeNs) {
+    return sendFramePlanesImpl(env, dstBuffer,
+                               yBuffer, ySize, yRowStride, yPixelStride,
+                               uBuffer, uSize, uRowStride, uPixelStride,
+                               vBuffer, vSize, vRowStride, vPixelStride,
+                               width, height, captureTimeNs, true);
 }
 
 /**
@@ -699,14 +889,14 @@ Java_net_sourceforge_opencamera_OMTSender_nativeSendFramePlanes(
  *         about a buffer, or no sender). JNI_TRUE does not mean a receiver took it — see
  *         nativeGetRingDrops / the sender's own delivered counters for that.
  */
-JNIEXPORT jboolean JNICALL
-Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
+static jboolean queueFramePlanesImpl(
         JNIEnv* env,
-        jobject /* this */,
         jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
         jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
         jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
-        jint width, jint height) {
+        jint width, jint height,
+        jlong captureTimeNs,
+        bool fromCaptureQueue) {
 
     if (!g_senderAlive.load(std::memory_order_acquire)) {
         LOGE("Cannot queue frame: sender not initialized");
@@ -766,6 +956,9 @@ Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
         g_ringState[idx] = SlotEmpty;        // nothing was read; the slot is as it was
         return JNI_FALSE;
     }
+    slot.copy.captureTimeNs = captureTimeNs;
+    slot.copy.timestampSource = g_captureTimestampSource.load(std::memory_order_acquire);
+    slot.copy.fromCaptureQueue = fromCaptureQueue;
     slot.seq = g_ringAdmitted.fetch_add(1) + 1;
     g_ringState[idx] = SlotQueued;
     g_ringOrder[g_ringOrderLen++] = (size_t)idx;
@@ -777,6 +970,62 @@ Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
     }
     g_ringCv.notify_one();
     return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
+        JNIEnv* env,
+        jobject /* this */,
+        jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
+        jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
+        jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
+        jint width, jint height) {
+    return queueFramePlanesImpl(env,
+                                yBuffer, ySize, yRowStride, yPixelStride,
+                                uBuffer, uSize, uRowStride, uPixelStride,
+                                vBuffer, vSize, vRowStride, vPixelStride,
+                                width, height, 0, false);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanesTimed(
+        JNIEnv* env,
+        jobject /* this */,
+        jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
+        jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
+        jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
+        jint width, jint height,
+        jlong captureTimeNs) {
+    return queueFramePlanesImpl(env,
+                                yBuffer, ySize, yRowStride, yPixelStride,
+                                uBuffer, uSize, uRowStride, uPixelStride,
+                                vBuffer, vSize, vRowStride, vPixelStride,
+                                width, height, captureTimeNs, true);
+}
+
+JNIEXPORT void JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource(
+        JNIEnv* /* env */,
+        jobject /* this */,
+        jint timestampSource) {
+    const int normalized = (timestampSource == OMT_TS_SOURCE_REALTIME)
+            ? OMT_TS_SOURCE_REALTIME
+            : OMT_TS_SOURCE_UNKNOWN;
+    const int prev = g_captureTimestampSource.exchange(normalized, std::memory_order_acq_rel);
+    if (prev != normalized) {
+        std::lock_guard<std::mutex> lock(g_senderMutex);
+        g_bootOffsetValid = false;
+        g_sessionRestartPending = true;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_net_sourceforge_opencamera_OMTSender_nativeNotifyStreamRestart(
+        JNIEnv* /* env */,
+        jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_senderMutex);
+    g_bootOffsetValid = false;
+    g_sessionRestartPending = true;
 }
 
 /**
@@ -904,6 +1153,7 @@ Java_net_sourceforge_opencamera_OMTSender_nativeCleanup(
     g_width = 0;
     g_height = 0;
     g_layoutLogged = false;
+    resetTimestampStateLocked();
 }
 
 // =============================================================

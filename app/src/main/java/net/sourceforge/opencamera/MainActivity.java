@@ -2506,6 +2506,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         if (omtStreamingManager == null) {
             startOmtAnnouncement(); // This creates the manager
         }
+        syncOmtTimestampSource();
 
         // Start streaming (will use existing announcement if available)
         if (omtStreamingManager != null
@@ -7172,6 +7173,14 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
 
         // Auto-start OMT mDNS announcement if enabled (makes device discoverable)
         autoStartOmtAnnouncement();
+        syncOmtTimestampSource();
+    }
+
+    private void syncOmtTimestampSource() {
+        if (omtStreamingManager != null && preview != null && preview.getCameraController() != null) {
+            omtStreamingManager.setSensorTimestampSource(
+                    preview.getCameraController().getSensorTimestampSource());
+        }
     }
 
     /**
