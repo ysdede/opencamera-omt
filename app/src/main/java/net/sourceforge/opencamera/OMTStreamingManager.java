@@ -226,6 +226,11 @@ public class OMTStreamingManager {
             return true;
         }
 
+        // The announcement may have been made at another size, or at 0x0 before the camera was open.
+        this.streamWidth = width;
+        this.streamHeight = height;
+        this.streamFps = fps;
+
         Log.i(TAG, "Starting OMT streaming: " + width + "x" + height + "@" + fps + "fps, quality=" + quality);
 
         // If not already announcing, start announcement first
@@ -307,6 +312,11 @@ public class OMTStreamingManager {
     public Surface getStreamingSurface() {
         return imageReader != null ? imageReader.getSurface() : null;
     }
+
+    /** The size and rate of the running stream; unlike the camera's profile, known while it reopens. */
+    public int getStreamWidth() { return streamWidth; }
+    public int getStreamHeight() { return streamHeight; }
+    public int getStreamFps() { return streamFps; }
 
     /**
      * Check if currently streaming.

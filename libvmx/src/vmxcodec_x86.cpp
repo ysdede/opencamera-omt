@@ -1376,6 +1376,7 @@ void VMX_EncodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE * pPlane, VMX_
 			{
 				nz = VMX_CTZ64(mIndex);
 				numZeros += nz;
+				if (numZeros >= 65536) EmitBitsMax(dataAC); // the code below is 34 bits or more
 				EncodeZeros(dataAC);
 				EmitBits32(dataAC);
 				EncodeValue(dataAC, pos[0]);
@@ -1408,6 +1409,7 @@ void VMX_EncodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE * pPlane, VMX_
 		}
 		src += (7 * stride);
 	}
+	if (numZeros >= 65536) EmitBitsMax(dataAC); // the code below is 34 bits or more
 	EncodeZeros(dataAC);
 	EmitBits32(dataAC);
 	FlushRemainingBits(dataAC);
@@ -1520,6 +1522,7 @@ void VMX_EncodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 			{
 				nz = VMX_CTZ64(mIndex);
 				numZeros += nz;
+				if (numZeros >= 65536) EmitBitsMax(dataAC); // the code below is 34 bits or more
 				EncodeZeros(dataAC);
 				EmitBits32(dataAC);
 				EncodeValue(dataAC, pos[0]);
@@ -1552,6 +1555,7 @@ void VMX_EncodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 		}
 		src += (7 * stride);
 	}
+	if (numZeros >= 65536) EmitBitsMax(dataAC); // the code below is 34 bits or more
 	EncodeZeros(dataAC);
 	EmitBits32(dataAC);
 	FlushRemainingBits(dataAC);
@@ -1622,6 +1626,7 @@ void VMX_DecodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE * pPlane, VMX_
 						}
 						else {
 							GETZEROSB(dataAC, bc);
+							RELOADBITS(dataAC);
 							bc += 2;
 							GETBITSB(dataAC, bc, val);
 							termsToDecode += val;
@@ -1630,6 +1635,7 @@ void VMX_DecodePlaneInternal128(VMX_INSTANCE* instance, VMX_PLANE * pPlane, VMX_
 					}
 					else {
 						GETZEROSB(dataAC, bc);
+						RELOADBITS(dataAC);
 						bc += 2;
 						GETBITSB(dataAC, bc, val);
 						TempBlock2[termsToDecode] = GetIntFrom2MagSign((val - 1));
@@ -1743,6 +1749,7 @@ void VMX_DecodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 						}
 						else {
 							GETZEROSB(dataAC, bc);
+							RELOADBITS(dataAC);
 							bc += 2;
 							GETBITSB(dataAC, bc, val);
 							termsToDecode += val;
@@ -1751,6 +1758,7 @@ void VMX_DecodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 					}
 					else {
 						GETZEROSB(dataAC, bc);
+						RELOADBITS(dataAC);
 						bc += 2;
 						GETBITSB(dataAC, bc, val);
 						TempBlock2[termsToDecode] = GetIntFrom2MagSign((val - 1));
@@ -1780,7 +1788,9 @@ void VMX_DecodePlaneInternal128_16(VMX_INSTANCE* instance, VMX_PLANE* pPlane, VM
 			TempBlock[0] += dcPred;
 			dcPred = TempBlock[0];
 
-			validCount = 1;
+			// validCount is set above when an AC code starts in this block. A block
+			// with none is DC only and is filled by the broadcast, the same rule the
+			// AVX2 decoder uses, so both paths decode it the same way.
 			if (validCount)
 			{
 				VMX_ZIG_INVQUANTIZE_IDCT_8X8_128_16(TempBlock, matrix, (BYTE*)pDst, stride, shift);
