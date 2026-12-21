@@ -216,6 +216,51 @@ public class UnitTest {
         assertTrue(best_fps2[0] == 7000 && best_fps2[1] == 10000);
     }
 
+    @Test
+    public void testSelectPreviewFpsRangeForOmtStreaming() {
+        List<int[]> ranges = new ArrayList<>();
+        ranges.add(new int[]{15000, 15000});
+        ranges.add(new int[]{15000, 20000});
+        ranges.add(new int[]{20000, 20000});
+        ranges.add(new int[]{24000, 24000});
+        ranges.add(new int[]{15000, 30000});
+        ranges.add(new int[]{30000, 30000});
+        ranges.add(new int[]{30000, 60000});
+        ranges.add(new int[]{60000, 60000});
+
+        // Camera2 Photo mode without OMT streaming: leaves FPS range cleared (null) so low-light
+        // photo preview behaves as upstream OpenCamera expects.
+        assertNull(Preview.selectPreviewFpsRange(
+                ranges, false, false, false, true, true, "default", 30.0));
+
+        // Camera2 Video mode + "default" FPS without OMT streaming: also leaves FPS range cleared.
+        assertNull(Preview.selectPreviewFpsRange(
+                ranges, false, false, true, true, true, "default", 30.0));
+
+        // Camera2 Photo mode WITH OMT streaming + "default" FPS: locks tight [30000, 30000] range
+        // instead of letting AE stretch exposure to 40-60 ms (25 / 20 / 16.6 fps).
+        assertArrayEquals(new int[]{30000, 30000}, Preview.selectPreviewFpsRange(
+                ranges, false, true, false, true, true, "default", 30.0));
+
+        // Camera2 Video mode WITH OMT streaming + "default" FPS: locks [30000, 30000].
+        assertArrayEquals(new int[]{30000, 30000}, Preview.selectPreviewFpsRange(
+                ranges, false, true, true, true, true, "default", 30.0));
+
+        // Camera2 Photo mode WITH OMT streaming + explicit 24 fps or 60 fps preference:
+        assertArrayEquals(new int[]{24000, 24000}, Preview.selectPreviewFpsRange(
+                ranges, false, true, false, true, true, "24", 24.0));
+        assertArrayEquals(new int[]{60000, 60000}, Preview.selectPreviewFpsRange(
+                ranges, false, true, false, true, true, "60", 60.0));
+
+        // Missing/zero capture rate during OMT streaming falls back to 30 fps (30000).
+        assertArrayEquals(new int[]{30000, 30000}, Preview.selectPreviewFpsRange(
+                ranges, false, true, false, true, true, "default", 0.0));
+
+        // Camera2 extension sessions forbid CONTROL_AE_TARGET_FPS_RANGE even while streaming.
+        assertNull(Preview.selectPreviewFpsRange(
+                ranges, true, true, false, true, true, "30", 30.0));
+    }
+
     private void compareVideoQuality(List<String> video_quality, List<String> exp_video_quality) {
         for(int i=0;i<video_quality.size();i++) {
             Log.d(TAG, "supported video quality: " + video_quality.get(i));

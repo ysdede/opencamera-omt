@@ -5336,6 +5336,58 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
      * http://stackoverflow.com/questions/18882461/why-is-the-default-android-camera
      * -preview-smoother-than-my-own-camera-preview .
      */
+    /**
+     * Selects the preview FPS range (in milli-fps, e.g. 30000 for 30 fps), or returns null when
+     * the controller's preview FPS range should be cleared to the HAL default.
+     *
+     * While OMT streaming is active ({@code is_omt_streaming == true}), Camera2 runs a
+     * {@code TEMPLATE_PREVIEW} session feeding the OMT {@code ImageReader} without a
+     * {@code MediaRecorder}. Leaving {@code CONTROL_AE_TARGET_FPS_RANGE} cleared lets Camera2 AE
+     * stretch exposure time to 40-60 ms (25 / 20 / 16.6 fps) in indoor lighting even in Photo mode
+     * or when {@code preference_video_fps} is {@code "default"}. Matching the preview FPS range to
+     * the active video profile's capture rate (defaulting to 30 fps, matching
+     * {@code MainActivity.startOmtStreaming()}) keeps the sensor cadence aligned with the stream's
+     * advertised frame rate, and restores normal OpenCamera preview behavior once streaming stops.
+     */
+    public static int[] selectPreviewFpsRange(
+            List<int[]> fps_ranges,
+            boolean is_camera_extension,
+            boolean is_omt_streaming,
+            boolean is_video,
+            boolean using_camera2,
+            boolean preview_too_dark,
+            String fps_value,
+            double video_capture_rate) {
+        if (fps_ranges == null || fps_ranges.isEmpty() || is_camera_extension) {
+            return null;
+        }
+        if (is_omt_streaming) {
+            int target_milli_fps = video_capture_rate > 0.0
+                    ? (int) Math.round(video_capture_rate * 1000.0)
+                    : 30000;
+            return matchPreviewFpsToVideo(fps_ranges, target_milli_fps);
+        }
+        if (is_video) {
+            if ("default".equals(fps_value) && using_camera2) {
+                if (MyDebug.LOG)
+                    Log.d(TAG, "don't set preview fps for camera2 and default fps video");
+                return null;
+            } else if ("default".equals(fps_value) && preview_too_dark) {
+                return chooseBestPreviewFps(fps_ranges);
+            } else {
+                return matchPreviewFpsToVideo(fps_ranges, (int) (video_capture_rate * 1000));
+            }
+        } else {
+            if (using_camera2) {
+                if (MyDebug.LOG)
+                    Log.d(TAG, "don't set preview fps for camera2 and photo");
+                return null;
+            } else {
+                return chooseBestPreviewFps(fps_ranges);
+            }
+        }
+    }
+
     private void setPreviewFps() {
         if (MyDebug.LOG)
             Log.d(TAG, "setPreviewFps()");
@@ -5346,77 +5398,23 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 Log.d(TAG, "fps_ranges not available");
             return;
         }
-        int[] selected_fps = null;
-        if (camera_controller.isCameraExtension()) {
-            // don't set preview fps if using camera extension
-            // (important not to return here however - still want to call
-            // camera_controller.clearPreviewFpsRange() to clear a previously set fps)
-        } else if (this.is_video) {
-            // For Nexus 5 and Nexus 6, we need to set the preview fps using
-            // matchPreviewFpsToVideo to avoid problem of dark preview in low light, as
-            // described above.
-            // When the video recording starts, the preview automatically adjusts, but still
-            // good to avoid too-dark preview before the user starts recording.
-            // However I'm wary of changing the behaviour for all devices at the moment,
-            // since some devices can be
-            // very picky about what works when it comes to recording video - e.g.,
-            // corruption in preview or resultant video.
-            // So for now, I'm just fixing the Nexus 5/6 behaviour without changing
-            // behaviour for other devices. Later we can test on other devices, to see if we
-            // can
-            // use chooseBestPreviewFps() more widely.
-            // Update for v1.31: we no longer seem to need this - I no longer get a dark
-            // preview in photo or video mode if we don't set the fps range;
-            // but leaving the code as it is, to be safe.
-            // Update for v1.43: implementing setPreviewFpsRange() for CameraController2
-            // caused the dark preview problem on
-            // OnePlus 3T. So enable the preview_too_dark for all devices on Camera2.
-            // Update for v1.43.3: had reports of problems (e.g., setting manual mode with
-            // video on camera2) since 1.43. It's unclear
-            // if there is any benefit to setting the preview fps when we aren't requesting
-            // a specific fps value, so seems safest to
-            // revert to the old behaviour (where CameraController2.setPreviewFpsRange() did
-            // nothing).
-            boolean preview_too_dark = using_android_l || Build.MODEL.equals("Nexus 5")
-                    || Build.MODEL.equals("Nexus 6");
-            String fps_value = applicationInterface.getVideoFPSPref();
-            if (MyDebug.LOG) {
-                Log.d(TAG, "preview_too_dark? " + preview_too_dark);
-                Log.d(TAG, "fps_value: " + fps_value);
-            }
-            if (fps_value.equals("default") && using_android_l) {
-                if (MyDebug.LOG)
-                    Log.d(TAG, "don't set preview fps for camera2 and default fps video");
-            } else if (fps_value.equals("default") && preview_too_dark) {
-                selected_fps = chooseBestPreviewFps(fps_ranges);
-            } else {
-                selected_fps = matchPreviewFpsToVideo(fps_ranges, (int) (profile.videoCaptureRate * 1000));
-            }
-        } else {
-            // note that setting an fps here in continuous video focus mode causes preview
-            // to not restart after taking a photo on Galaxy Nexus
-            // but we need to do this, to get good light for Nexus 5 or 6
-            // we could hardcode behaviour like we do for video, but this is the same way
-            // that Google Camera chooses preview fps for photos
-            // or I could hardcode behaviour for Galaxy Nexus, but since it's an old device
-            // (and an obscure bug anyway - most users don't really need continuous focus in
-            // photo mode), better to live with the bug rather than complicating the code
-            // Update for v1.29: this doesn't seem to happen on Galaxy Nexus with continuous
-            // picture focus mode, which is what we now use
-            // Update for v1.31: we no longer seem to need this for old API - I no longer
-            // get a dark preview in photo or video mode if we don't set the fps range;
-            // but leaving the code as it is, to be safe.
-            // Update for v1.43.3: as noted above, setPreviewFpsRange() was implemented for
-            // CameraController2 in v1.43, but no evidence this
-            // is needed for anything, so thinking about it, best to keep things as they
-            // were before for Camera2
-            if (using_android_l) {
-                if (MyDebug.LOG)
-                    Log.d(TAG, "don't set preview fps for camera2 and photo");
-            } else {
-                selected_fps = chooseBestPreviewFps(fps_ranges);
-            }
+        boolean preview_too_dark = using_android_l || Build.MODEL.equals("Nexus 5")
+                || Build.MODEL.equals("Nexus 6");
+        String fps_value = applicationInterface.getVideoFPSPref();
+        if (MyDebug.LOG && this.is_video) {
+            Log.d(TAG, "preview_too_dark? " + preview_too_dark);
+            Log.d(TAG, "fps_value: " + fps_value);
         }
+        double capture_rate = profile != null ? profile.videoCaptureRate : 0.0;
+        int[] selected_fps = selectPreviewFpsRange(
+                fps_ranges,
+                camera_controller.isCameraExtension(),
+                this.omt_streaming_surface != null,
+                this.is_video,
+                using_android_l,
+                preview_too_dark,
+                fps_value,
+                capture_rate);
         if (selected_fps != null) {
             if (MyDebug.LOG)
                 Log.d(TAG, "set preview fps range: " + Arrays.toString(selected_fps));
