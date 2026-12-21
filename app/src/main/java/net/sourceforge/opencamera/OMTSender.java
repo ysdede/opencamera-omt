@@ -35,6 +35,11 @@ public class OMTSender {
     public static final int QUALITY_MEDIUM = 50; // ~100 Mbps @ 1080p30
     public static final int QUALITY_HIGH = 100; // ~130 Mbps @ 1080p30 (Wired/Wi-Fi 6 only)
 
+    /** Camera2 SENSOR_INFO_TIMESTAMP_SOURCE values (UNKNOWN = System.nanoTime / CLOCK_MONOTONIC,
+     *  REALTIME = SystemClock.elapsedRealtimeNanos / CLOCK_BOOTTIME). */
+    public static final int TIMESTAMP_SOURCE_UNKNOWN = 0;
+    public static final int TIMESTAMP_SOURCE_REALTIME = 1;
+
     // volatile: cleanup() runs on the main thread while the frame and stats calls come from the
     // streaming manager's background thread.
     private volatile boolean isInitialized = false;
@@ -210,6 +215,43 @@ public class OMTSender {
     }
 
     /**
+     * Synchronous plane send with an explicit camera capture timestamp in nanoseconds.
+     */
+    public boolean sendFramePlanes(ByteBuffer dst,
+                                   ByteBuffer y, int ySize, int yRowStride, int yPixelStride,
+                                   ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
+                                   ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
+                                   int width, int height, long captureTimeNs) {
+        if (!isInitialized) {
+            Log.e(TAG, "Cannot send frame: OMTSender not initialized");
+            return false;
+        }
+        if (dst == null || y == null || u == null || v == null) {
+            Log.e(TAG, "Cannot send frame: a plane buffer is null");
+            return false;
+        }
+        if (!dst.isDirect() || !y.isDirect() || !u.isDirect() || !v.isDirect()) {
+            Log.e(TAG, "Cannot send frame: plane buffers must all be direct ByteBuffers");
+            return false;
+        }
+        if (y.position() != 0 || u.position() != 0 || v.position() != 0) {
+            Log.e(TAG, "Cannot send frame: plane buffers must be positioned at 0");
+            return false;
+        }
+        if (dst.capacity() < nv12BufferSize(yRowStride, height)) {
+            Log.e(TAG, "Cannot send frame: destination buffer " + dst.capacity()
+                    + " is smaller than the packed NV12 size for stride=" + yRowStride
+                    + " height=" + height);
+            return false;
+        }
+
+        return nativeSendFramePlanesTimed(dst, y, ySize, yRowStride, yPixelStride,
+                                          u, uSize, uRowStride, uPixelStride,
+                                          v, vSize, vRowStride, vPixelStride,
+                                          width, height, captureTimeNs);
+    }
+
+    /**
      * Hand one Camera2 {@code ImageFormat.YUV_420_888} frame to the native encoder thread.
      *
      * This is the capture path. It does the plane-descriptor checks, copies the plane bytes into a
@@ -229,6 +271,24 @@ public class OMTSender {
                                     ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
                                     ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
                                     int width, int height) {
+        return queueFramePlanes(y, ySize, yRowStride, yPixelStride,
+                                u, uSize, uRowStride, uPixelStride,
+                                v, vSize, vRowStride, vPixelStride,
+                                width, height, 0L);
+    }
+
+    /**
+     * Hand one Camera2 {@code ImageFormat.YUV_420_888} frame and its sensor capture timestamp
+     * ({@code Image.getTimestamp()}, in nanoseconds) to the native encoder thread.
+     *
+     * A positive {@code captureTimeNs} is converted to the monotonic 100 ns OMT clock base (matching
+     * {@code AudioTimestamp.TIMEBASE_MONOTONIC}) according to {@link #setTimestampSource(int)}. A
+     * missing ({@code <= 0}) timestamp falls back to the native monotonic clock.
+     */
+    public boolean queueFramePlanes(ByteBuffer y, int ySize, int yRowStride, int yPixelStride,
+                                    ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
+                                    ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
+                                    int width, int height, long captureTimeNs) {
         if (!isInitialized) {
             Log.e(TAG, "Cannot queue frame: OMTSender not initialized");
             return false;
@@ -253,9 +313,29 @@ public class OMTSender {
             return false;
         }
 
-        return nativeQueueFramePlanes(y, ySize, yRowStride, yPixelStride,
-                                      u, uSize, uRowStride, uPixelStride,
-                                      v, vSize, vRowStride, vPixelStride, width, height);
+        return nativeQueueFramePlanesTimed(y, ySize, yRowStride, yPixelStride,
+                                           u, uSize, uRowStride, uPixelStride,
+                                           v, vSize, vRowStride, vPixelStride,
+                                           width, height, captureTimeNs);
+    }
+
+    /**
+     * Configure the clock domain of {@code captureTimeNs} ({@link #TIMESTAMP_SOURCE_UNKNOWN} for
+     * {@code CLOCK_MONOTONIC}, {@link #TIMESTAMP_SOURCE_REALTIME} for {@code CLOCK_BOOTTIME}).
+     * Remembered natively across sender creation, so it may be called before {@link #init}.
+     */
+    public void setTimestampSource(int timestampSource) {
+        nativeSetTimestampSource(timestampSource);
+    }
+
+    /**
+     * Mark a capture-session restart on an already-initialized sender (e.g. {@code stopStreaming}
+     * followed by {@code startStreaming} while mDNS announcement kept the sender alive).
+     */
+    public void notifyStreamRestart() {
+        if (isInitialized) {
+            nativeNotifyStreamRestart();
+        }
     }
 
     /**
@@ -424,10 +504,25 @@ public class OMTSender {
                                                  ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
                                                  int width, int height);
 
+    private native boolean nativeSendFramePlanesTimed(ByteBuffer dst,
+                                                      ByteBuffer y, int ySize, int yRowStride, int yPixelStride,
+                                                      ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
+                                                      ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
+                                                      int width, int height, long captureTimeNs);
+
     private native boolean nativeQueueFramePlanes(ByteBuffer y, int ySize, int yRowStride, int yPixelStride,
                                                   ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
                                                   ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
                                                   int width, int height);
+
+    private native boolean nativeQueueFramePlanesTimed(ByteBuffer y, int ySize, int yRowStride, int yPixelStride,
+                                                       ByteBuffer u, int uSize, int uRowStride, int uPixelStride,
+                                                       ByteBuffer v, int vSize, int vRowStride, int vPixelStride,
+                                                       int width, int height, long captureTimeNs);
+
+    private native void nativeSetTimestampSource(int timestampSource);
+
+    private native void nativeNotifyStreamRestart();
 
     private native long nativeGetRingDrops();
 

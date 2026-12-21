@@ -63,7 +63,9 @@
 #include <cstdarg>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <string>
@@ -205,6 +207,7 @@ struct Delivered {
     void* data = nullptr;           // the destination buffer the frame was packed into
     int dataLength = 0;
     int codec = 0;                  // the codec the bridge declared for this payload (NV12 or NV21)
+    int64_t timestamp = 0;          // 100 ns wire timestamp handed to omt_send
     std::vector<uint8_t> bytes;     // the payload, copied at the moment of sending
     std::string stamp;              // log text produced while this frame was in flight
 };
@@ -247,6 +250,7 @@ int omt_send(omt_send_t* instance, OMTMediaFrame* frame) {
         d.data = frame->Data;
         d.dataLength = frame->DataLength;
         d.codec = frame->Codec;
+        d.timestamp = frame->Timestamp;
         const size_t logBefore = g_qaLog.size();
         d.bytes.assign(static_cast<uint8_t*>(frame->Data),
                        static_cast<uint8_t*>(frame->Data) + (frame->DataLength > 0 ? frame->DataLength : 0));
@@ -295,11 +299,24 @@ __attribute__((weak)) jboolean Java_net_sourceforge_opencamera_OMTSender_nativeQ
         jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
         jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
         jint width, jint height);
+__attribute__((weak)) jboolean Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanesTimed(
+        JNIEnv*, jobject,
+        jobject yBuffer, jint ySize, jint yRowStride, jint yPixelStride,
+        jobject uBuffer, jint uSize, jint uRowStride, jint uPixelStride,
+        jobject vBuffer, jint vSize, jint vRowStride, jint vPixelStride,
+        jint width, jint height, jlong captureTimeNs);
+__attribute__((weak)) void Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource(
+        JNIEnv*, jobject, jint timestampSource);
+__attribute__((weak)) void Java_net_sourceforge_opencamera_OMTSender_nativeNotifyStreamRestart(
+        JNIEnv*, jobject);
 __attribute__((weak)) jlong Java_net_sourceforge_opencamera_OMTSender_nativeGetRingDrops(JNIEnv*, jobject);
 }
 
 static bool haveQueueEntry() {
     return &Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes != nullptr;
+}
+static bool haveTimedQueueEntry() {
+    return &Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanesTimed != nullptr;
 }
 static long long ringDrops() {
     if (&Java_net_sourceforge_opencamera_OMTSender_nativeGetRingDrops == nullptr) return -1;
@@ -332,7 +349,8 @@ struct QueueResult {
 static const int64_t HONEST = INT64_MIN;
 
 static QueueResult driveQueue(const Frame& f, int64_t yClaim = HONEST, int64_t uClaim = HONEST,
-                              int64_t vClaim = HONEST, bool sameUvHandle = false) {
+                              int64_t vClaim = HONEST, bool sameUvHandle = false,
+                              bool useCaptureTimestamp = false, int64_t captureTimeNs = 0) {
     JNIEnv env;
     const int64_t yCap = (int64_t)f.img.yAllocSize();
     const int64_t uCap = f.img.uCapacity();
@@ -366,7 +384,14 @@ static QueueResult driveQueue(const Frame& f, int64_t yClaim = HONEST, int64_t u
     QueueResult r;
     const size_t logBefore = g_qaLog.size();
     auto t0 = clock_::now();
-    if (haveQueueEntry()) {
+    if (useCaptureTimestamp && haveTimedQueueEntry()) {
+        r.verdict = Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanesTimed(
+                &env, nullptr,
+                yH, (jint)ySize, (jint)f.img.yRow, 1,
+                uH, (jint)uSize, (jint)f.img.chromaRow, (jint)f.img.chromaPix(),
+                vH, (jint)vSize, (jint)f.img.chromaRow, (jint)f.img.chromaPix(),
+                (jint)FRAME_W, (jint)FRAME_H, (jlong)captureTimeNs);
+    } else if (haveQueueEntry()) {
         r.verdict = Java_net_sourceforge_opencamera_OMTSender_nativeQueueFramePlanes(
                 &env, nullptr,
                 yH, (jint)ySize, (jint)f.img.yRow, 1,
@@ -817,6 +842,109 @@ int main() {
            "E7b the frames admitted before teardown still reached the sender ("
            + std::to_string(earlyDelivered) + " of " + std::to_string(earlyAdmitted) + ")");
         g_delivered.clear();
+    }
+
+    /* ═════════════ E8: capture timestamps survive queue + encode delay, timebase & restarts ═══ */
+    if (haveTimedQueueEntry()) {
+        JNIEnv env;
+        /* E8a: three frames queued back-to-back (<5 ms) while each encode takes 70 ms. Wire stamps
+         * must reflect the 33.3333 ms sensor capture intervals (exact ns / 100), not the 70 ms
+         * encode completions. Restoring send-time stamping (et-mutant-send-timestamp) turns RED. */
+        if (restart("qa-e8a")) {
+            if (&Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource)
+                Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource(&env, nullptr, 0);
+            qa_stub::encodeDelayUs = 70 * 1000;
+            g_record = true;
+            const int64_t capNs[3] = {
+                10000000000LL,
+                10033333300LL,
+                10066666700LL,
+            };
+            for (int i = 0; i < 3; ++i) {
+                Frame f(40 + i, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+                driveQueue(f, HONEST, HONEST, HONEST, false, true, capNs[i]);
+            }
+            stream->stop();
+            g_record = false;
+            qa_stub::encodeDelayUs = 0;
+
+            ok(g_delivered.size() == 3
+               && g_delivered[0].timestamp == 100000000LL
+               && g_delivered[1].timestamp == 100333333LL
+               && g_delivered[2].timestamp == 100666667LL,
+               "E8a wire timestamps preserve exact captureTimeNs/100 ticks across 70 ms encode delays ("
+               + (g_delivered.size() == 3
+                    ? std::to_string(g_delivered[0].timestamp) + ", "
+                      + std::to_string(g_delivered[1].timestamp) + ", "
+                      + std::to_string(g_delivered[2].timestamp)
+                    : "delivered=" + std::to_string(g_delivered.size())) + ")");
+            g_delivered.clear();
+        }
+
+        /* E8b: SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME (CLOCK_BOOTTIME) converts onto CLOCK_MONOTONIC
+         * while preserving exact frame-to-frame deltas. */
+        if (restart("qa-e8b") && &Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource) {
+            Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource(&env, nullptr, 1);
+            struct timespec tsBoot {}, tsMono {};
+            clock_gettime(CLOCK_BOOTTIME, &tsBoot);
+            clock_gettime(CLOCK_MONOTONIC, &tsMono);
+            const int64_t b0 = (int64_t)tsBoot.tv_sec * 1000000000LL + tsBoot.tv_nsec;
+            const int64_t m0 = (int64_t)tsMono.tv_sec * 1000000000LL + tsMono.tv_nsec;
+            g_record = true;
+            Frame f0(43, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            Frame f1(44, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            driveQueue(f0, HONEST, HONEST, HONEST, false, true, b0);
+            driveQueue(f1, HONEST, HONEST, HONEST, false, true, b0 + 33333300LL);
+            stream->stop();
+            g_record = false;
+            Java_net_sourceforge_opencamera_OMTSender_nativeSetTimestampSource(&env, nullptr, 0);
+
+            const bool onMonoBase = g_delivered.size() == 2
+                    && std::llabs(g_delivered[0].timestamp * 100LL - m0) < 250000000LL;
+            const bool exactStep = g_delivered.size() == 2
+                    && (g_delivered[1].timestamp - g_delivered[0].timestamp) == 333333LL;
+            ok(onMonoBase && exactStep,
+               "E8b REALTIME (CLOCK_BOOTTIME) capture timestamps land on CLOCK_MONOTONIC with exact 333333-tick step");
+            g_delivered.clear();
+        }
+
+        /* E8c: missing value (<= 0), backward timestamp within a session, and session restart
+         * (stopStreaming -> startStreaming on a live sender) starting at a lower sensor clock. */
+        if (restart("qa-e8c")) {
+            g_qaLog.clear();
+            g_record = true;
+            Frame fm(45, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            Frame fa(46, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            Frame fb(47, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            driveQueue(fm, HONEST, HONEST, HONEST, false, true, 0);                 // missing -> monotonic fallback
+            driveQueue(fa, HONEST, HONEST, HONEST, false, true, 9000000000000LL);   // 90,000,000,000 ticks
+            driveQueue(fb, HONEST, HONEST, HONEST, false, true, 8999990000000LL);   // backward -> clamp +1
+            // Wait until those three have drained before signaling a capture-session restart.
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            if (&Java_net_sourceforge_opencamera_OMTSender_nativeNotifyStreamRestart)
+                Java_net_sourceforge_opencamera_OMTSender_nativeNotifyStreamRestart(&env, nullptr);
+            Frame fr0(48, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            Frame fr1(49, fakehal::Shape::SemiPlanarUV, Y_ROW, CHROMA_ROW);
+            driveQueue(fr0, HONEST, HONEST, HONEST, false, true, 50000000000LL);
+            driveQueue(fr1, HONEST, HONEST, HONEST, false, true, 50033333300LL);
+            stream->stop();
+            g_record = false;
+
+            const std::string logSnap = g_qaLog.snapshot();
+            const bool countOk = g_delivered.size() == 5;
+            const bool missingOk = countOk && g_delivered[0].timestamp > 0
+                    && has(logSnap, "without a positive capture timestamp");
+            const bool clampOk = countOk
+                    && g_delivered[1].timestamp == 90000000000LL
+                    && g_delivered[2].timestamp == 90000000001LL;
+            const bool restartOk = countOk
+                    && g_delivered[3].timestamp > g_delivered[2].timestamp
+                    && (g_delivered[4].timestamp - g_delivered[3].timestamp) == 333333LL;
+            ok(missingOk && clampOk && restartOk,
+               "E8c missing value falls back to monotonic, backward stamp clamps monotonically, and "
+               "session restart shifts cleanly while preserving the 333333-tick sensor interval");
+            g_delivered.clear();
+        }
     }
 
     if (stream) stream->stop();

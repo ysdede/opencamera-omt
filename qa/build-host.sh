@@ -1988,6 +1988,17 @@ mutate_jni "$ET8" OMTBridge.cpp \
   "close the gate only after the stop"
 build_et et-mutant-restart-during-stop fail "$ET8/OMTBridge.cpp"
 
+# ET11: stamp every frame at send time instead of preserving its camera capture timestamp. Monotonicity
+# still holds, so only an assertion over known capture intervals under encode delay (E8a) sees it.
+ET11=$(fresh_copy_jni mutant-et-send-timestamp)
+mutate_jni "$ET11" OMTBridge.cpp \
+  '    const int64_t timestamp = resolveFrameTimestampTicks(
+            captureTimeNs, timestampSource, fromCaptureQueue);' \
+  '    const int64_t timestamp = resolveFrameTimestampTicks(
+            0, timestampSource, false);   // MUTANT: ignore captureTimeNs and stamp at send time' \
+  "stamp frames with send time instead of capture time"
+build_et et-mutant-send-timestamp fail "$ET11/OMTBridge.cpp"
+
 
 echo
 if [ "$HARNESS_ERR" -ne 0 ]; then

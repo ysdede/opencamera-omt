@@ -297,6 +297,16 @@ public class CameraController2 extends CameraController {
         this.omt_streaming_surface = surface;
     }
 
+    @Override
+    public int getSensorTimestampSource() {
+        Integer src = characteristics != null
+                ? characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+                : null;
+        return (src != null && src == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+                ? TIMESTAMP_SOURCE_REALTIME
+                : TIMESTAMP_SOURCE_UNKNOWN;
+    }
+
     private int preview_width;
     private int preview_height;
 
