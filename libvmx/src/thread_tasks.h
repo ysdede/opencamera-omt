@@ -42,7 +42,7 @@
 // p0-14: re-vendored from master 5378149. The thread cap is upstream's now (libvmx #61).
 // p0-15: re-vendored from master b7e31bb (libvmx #71).
 // p0-16: re-vendored from master bc087aa (libvmx #72 and #73).
-__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-16-neon";
+__attribute__((used)) static const char VMX_ThreadTaskBuildTag[] = "vmx-thread-task-predicate-wait-p0-17-neon";
 
 struct ThreadTask
 {

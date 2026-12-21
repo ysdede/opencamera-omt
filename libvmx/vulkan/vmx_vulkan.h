@@ -180,6 +180,13 @@ bool VMX_VulkanEncodeRingSubmitP216DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_
                                                 int slotIndex, VkBuffer srcP216DeviceBuf,
                                                 uint32_t strideBytes);
 
+// Submit a GPU-resident 8-bit semi-planar 4:2:0 NV12 (nv21=false) or NV21 (nv21=true) device buffer
+// into `slotIndex` (non-blocking). Requires ring created with hasAlpha=false and even height.
+bool VMX_VulkanEncodeRingSubmitNV12DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                                int slotIndex, VkBuffer srcNv12DeviceBuf,
+                                                uint32_t strideYBytes, uint32_t strideUVBytes,
+                                                uint32_t uvOffsetBytes, bool nv21 = false);
+
 // Submit a RAM-resident BGRA/BGRX frame into `slotIndex` (non-blocking; requires enableHostStaging=true).
 // If srcHostPixels != nullptr, copies width*height*4 bytes (or row-by-row when strideBytes > width*4)
 // into the slot's staging buffer before uploading to GPU.
@@ -187,6 +194,19 @@ bool VMX_VulkanEncodeRingSubmitP216DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_
 bool VMX_VulkanEncodeRingSubmitHost(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
                                     int slotIndex, const BYTE* srcHostPixels,
                                     uint32_t strideBytes = 0);
+
+// Submit a RAM-resident 8-bit semi-planar 4:2:0 NV12 (nv21=false) or NV21 (nv21=true) frame into
+// `slotIndex` (non-blocking; requires enableHostStaging=true, hasAlpha=false, and even height).
+// If srcHostPixels != nullptr, copies Y (height rows) and UV (height/2 rows) into the slot's staging
+// buffer. If srcHostPixels == nullptr, encodes whatever the caller wrote via
+// VMX_VulkanEncodeRingMapHostInput() using the supplied strides/uvOffset. Zero values default to
+// width, the resolved Y stride and Y stride times height, respectively. On unified-memory
+// integrated/mobile GPUs and ReBAR-enabled discrete GPUs, the shader reads the mapped staging
+// buffer directly with no GPU-side copy.
+bool VMX_VulkanEncodeRingSubmitNV12Host(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                        int slotIndex, const BYTE* srcHostPixels,
+                                        uint32_t strideYBytes = 0, uint32_t strideUVBytes = 0,
+                                        uint32_t uvOffsetBytes = 0, bool nv21 = false);
 
 // Wait for `slotIndex` to finish on the GPU and frame the resulting VMX1 bitstream into dstBitstream.
 // The frame is written with the quality and DC shift that were on `vmx` when it was submitted, so the

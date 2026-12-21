@@ -354,11 +354,17 @@ VMX_API VMX_INSTANCE* VMX_Create(VMX_SIZE dimensions, VMX_PROFILE profile, VMX_C
 
 	const int runnable = VMX_RunnableCpuCount();
 #if defined(ARM64) || defined(__ANDROID__)
-	//The table's counts assume desktop cores: 2 threads at 720p and 1080p leave most of a phone or an ARM
-	//board idle and miss frames. Slices are handed out one at a time, so little cores help without holding
-	//the frame back. Use one thread per core, up to 8.
-	if (dimensions.height >= 720 && dimensions.height < 4320 && runnable > instance->Threads)
-		instance->Threads = runnable < 8 ? runnable : 8;
+	//The table's 720p/1080p count (2) under-utilizes mobile and ARM boards and forces higher DVFS operating
+	//points, while waking all 8 cores on a heterogeneous 8-core SoC at 4K contends with camera/network work
+	//and hits thermal throttling sooner during sustained streaming. Use half the runnable cores clamped to
+	//[4, 8] (4 threads on 8-core SoCs, scaling up to 8 on 16+ core ARM systems), capped to runnable below.
+	if (dimensions.height >= 720 && dimensions.height < 4320)
+	{
+		int armThreads = runnable / 2;
+		if (armThreads < 4) armThreads = 4;
+		if (armThreads > 8) armThreads = 8;
+		instance->Threads = armThreads;
+	}
 #endif
 	//Never fan out to more CPUs than this process may run on: the frame waits for its slowest task, and
 	//tasks beyond that number only wait for a core. The bitstream does not depend on the count.

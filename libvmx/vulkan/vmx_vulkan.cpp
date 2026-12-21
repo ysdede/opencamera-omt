@@ -72,26 +72,108 @@ struct GpuBuf {
 	VkDeviceMemory mem = VK_NULL_HANDLE;
 	VkDeviceSize size = 0;
 	void* mapped = nullptr;
+	bool coherent = true;
 };
 
-static uint32_t FindMemoryType(VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer = 0)
+static inline void InvalidateBuf(VkDevice dev, const GpuBuf& b)
+{
+	if (b.coherent || !b.mem) return;
+	VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+	r.memory = b.mem;
+	r.offset = 0;
+	r.size = VK_WHOLE_SIZE;
+	vkInvalidateMappedMemoryRanges(dev, 1, &r);
+}
+
+static inline void FlushBuf(VkDevice dev, const GpuBuf& b)
+{
+	if (b.coherent || !b.mem) return;
+	VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+	r.memory = b.mem;
+	r.offset = 0;
+	r.size = VK_WHOLE_SIZE;
+	vkFlushMappedMemoryRanges(dev, 1, &r);
+}
+
+// Invalidate only the slice stream byte ranges actually written by the entropy shader,
+// avoiding full-buffer (up to 32+ MB) cache invalidation on non-coherent mobile GPUs.
+static std::vector<VkMappedMemoryRange> SliceStreamRanges(
+	VkDeviceSize atomSize, const GpuBuf& b, uint32_t sliceCount,
+	size_t dcStride, size_t acStride, const uint32_t* lens)
+{
+	const VkDeviceSize atom = atomSize ? atomSize : 64;
+	const VkDeviceSize acBase = static_cast<VkDeviceSize>(sliceCount) * dcStride;
+	std::vector<VkMappedMemoryRange> ranges;
+	ranges.reserve(2u * sliceCount);
+	auto addRange = [&](VkDeviceSize off, VkDeviceSize len) {
+		if (len == 0) return;
+		VkDeviceSize start = (off / atom) * atom;
+		VkDeviceSize end = ((off + len + atom - 1) / atom) * atom;
+		if (end > b.size) end = b.size;
+		if (!ranges.empty())
+		{
+			auto& prev = ranges.back();
+			if (prev.size == VK_WHOLE_SIZE) return;
+			if (start <= prev.offset + prev.size)
+			{
+				VkDeviceSize prevEnd = prev.offset + prev.size;
+				if (end > prevEnd) prev.size = (end >= b.size) ? VK_WHOLE_SIZE : end - prev.offset;
+				return;
+			}
+		}
+		VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+		r.memory = b.mem;
+		r.offset = start;
+		r.size = (end >= b.size) ? VK_WHOLE_SIZE : (end - start);
+		ranges.push_back(r);
+	};
+	// Payloads are grouped by plane, but the shader writes one DC/AC length pair per slice.
+	for (uint32_t i = 0; i < sliceCount; i++)
+		addRange(static_cast<VkDeviceSize>(i) * dcStride, lens[2u * i]);
+	for (uint32_t i = 0; i < sliceCount; i++)
+		addRange(acBase + static_cast<VkDeviceSize>(i) * acStride, lens[2u * i + 1u]);
+	return ranges;
+}
+
+static void InvalidateSliceStreams(VkDevice dev, VkDeviceSize atomSize, const GpuBuf& b,
+                                   uint32_t sliceCount, size_t dcStride, size_t acStride,
+                                   const uint32_t* lens)
+{
+	if (b.coherent || !b.mem) return;
+	auto ranges = SliceStreamRanges(atomSize, b, sliceCount, dcStride, acStride, lens);
+	if (!ranges.empty())
+		vkInvalidateMappedMemoryRanges(dev, static_cast<uint32_t>(ranges.size()), ranges.data());
+}
+
+static uint32_t FindMemoryType(VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer = 0, bool* outCoherent = nullptr)
 {
 	VkPhysicalDeviceMemoryProperties mp{};
 	vkGetPhysicalDeviceMemoryProperties(phys, &mp);
-	if (prefer)
-	{
+	auto pick = [&](VkMemoryPropertyFlags req) -> uint32_t {
 		for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
 		{
-			if ((typeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & (want | prefer)) == (want | prefer))
+			if ((typeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & req) == req)
+			{
+				if (outCoherent) *outCoherent = (mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 				return i;
+			}
+		}
+		return UINT32_MAX;
+	};
+	if (prefer)
+	{
+		uint32_t idx = pick(want | prefer);
+		if (idx != UINT32_MAX) return idx;
+		// Mobile GPUs (e.g. ARM Mali) often expose HOST_CACHED only on non-coherent memory types.
+		// When the caller explicitly prefers HOST_CACHED for CPU readback, prefer cached+non-coherent
+		// (explicitly invalidated after fence wait) over uncached coherent memory (4x faster reads).
+		if ((prefer & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && (want & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+		{
+			idx = pick((want & ~VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) | prefer);
+			if (idx != UINT32_MAX) return idx;
 		}
 	}
-	for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
-	{
-		if ((typeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
-			return i;
-	}
-	return UINT32_MAX;
+	return pick(want);
 }
 
 static bool AllocBuf(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -105,7 +187,8 @@ static bool AllocBuf(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize size, VkB
 
 	VkMemoryRequirements mr{};
 	vkGetBufferMemoryRequirements(dev, out.buf, &mr);
-	uint32_t mt = FindMemoryType(phys, mr.memoryTypeBits, want, prefer);
+	bool coherent = true;
+	uint32_t mt = FindMemoryType(phys, mr.memoryTypeBits, want, prefer, &coherent);
 	if (mt == UINT32_MAX) { vkDestroyBuffer(dev, out.buf, nullptr); out.buf = VK_NULL_HANDLE; return false; }
 
 	VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -125,9 +208,10 @@ static bool AllocBuf(VkPhysicalDevice phys, VkDevice dev, VkDeviceSize size, VkB
 		return false;
 	}
 	out.size = size;
+	out.coherent = coherent;
 	if (mapIt)
 	{
-		if (vkMapMemory(dev, out.mem, 0, size, 0, &out.mapped) != VK_SUCCESS)
+		if (vkMapMemory(dev, out.mem, 0, coherent ? size : VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS)
 		{
 			vkFreeMemory(dev, out.mem, nullptr);
 			vkDestroyBuffer(dev, out.buf, nullptr);
@@ -164,6 +248,8 @@ struct VMX_VulkanContext {
 	VkQueue queue = VK_NULL_HANDLE;
 	uint32_t queueFamily = 0;
 	char deviceName[256] = {};
+	VkDeviceSize nonCoherentAtomSize = 64;
+	bool isIntegratedGpu = false;
 	std::mutex queueMtx;
 
 	VkCommandPool cmdPool = VK_NULL_HANDLE;
@@ -250,6 +336,8 @@ static void CreateEntropyPipeline(VMX_VulkanContext* ctx)
 {
 	VkPhysicalDeviceProperties props{};
 	vkGetPhysicalDeviceProperties(ctx->physDev, &props);
+	ctx->nonCoherentAtomSize = props.limits.nonCoherentAtomSize ? props.limits.nonCoherentAtomSize : 64;
+	ctx->isIntegratedGpu = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 	const VkPhysicalDeviceLimits& lim = props.limits;
 	if (lim.maxComputeWorkGroupInvocations < 256 || lim.maxComputeWorkGroupSize[0] < 256 ||
 	    lim.maxPerStageDescriptorStorageBuffers < 5)
@@ -794,6 +882,7 @@ static bool EnsureGpuEntropy(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx)
 		eu.PlaneAcBase[p] = ctx->acBase[p];
 	}
 	memcpy(ctx->entUboBuf.mapped, &eu, sizeof(eu));
+	FlushBuf(ctx->device, ctx->entUboBuf);
 
 	VkDescriptorBufferInfo bi[6] = {
 		{ ctx->encHdrDevBuf.buf, 0, VK_WHOLE_SIZE },
@@ -847,7 +936,11 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 	vkUpdateDescriptorSets(ctx->device, 5, wd, 0, nullptr);
 
 	uint32_t* lens = gpuEntropy ? static_cast<uint32_t*>(ctx->entLensBuf.mapped) : nullptr;
-	if (lens) lens[2u * ctx->sliceCount] = 0u;
+	if (lens)
+	{
+		lens[2u * ctx->sliceCount] = 0u;
+		FlushBuf(ctx->device, ctx->entLensBuf);
+	}
 
 	vkResetFences(ctx->device, 1, &ctx->fence);
 	vkResetCommandBuffer(ctx->cmdBuf, 0);
@@ -915,6 +1008,7 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 
 	const double t1 = NowMs();
 
+	InvalidateBuf(ctx->device, ctx->encCursorHostBuf);
 	const uint32_t* cursors = static_cast<const uint32_t*>(ctx->encCursorHostBuf.mapped);
 	if (outNonOpaque) *outNonOpaque = (cursors[4u * ctx->sliceCount] != 0u);
 
@@ -922,10 +1016,13 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 	size_t readBytes = 0;
 	if (gpuEntropy)
 	{
+		InvalidateBuf(ctx->device, ctx->entLensBuf);
 		if (lens[2u * ctx->sliceCount] != 0u) return kEncodeOverflow;
 		const BYTE* out = static_cast<const BYTE*>(ctx->entOutBuf.mapped);
 		const size_t dcStride = static_cast<size_t>(ctx->entDcSliceWords) * 4u;
 		const size_t acStride = static_cast<size_t>(ctx->entAcSliceWords) * 4u;
+		InvalidateSliceStreams(ctx->device, ctx->nonCoherentAtomSize, ctx->entOutBuf,
+		                       ctx->sliceCount, dcStride, acStride, lens);
 		for (uint32_t i = 0; i < 2u * ctx->sliceCount; i++) readBytes += lens[i];
 		encodedBytes = VMX_SaveFromSliceStreams(vmx, planes, 0, out, dcStride,
 		                                        out + static_cast<size_t>(ctx->sliceCount) * dcStride, acStride,
@@ -933,6 +1030,8 @@ static int EncodeOnce(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx, VkPipeline pipe
 	}
 	else
 	{
+		InvalidateBuf(ctx->device, ctx->encHdrBuf);
+		InvalidateBuf(ctx->device, ctx->encAcBuf);
 		VMX_HYBRID_PLANE hp[4] = {};
 		auto* baseHdr = static_cast<VMX_HYBRID_BLOCK_HDR*>(ctx->encHdrBuf.mapped);
 		auto* baseAc = static_cast<uint32_t*>(ctx->encAcBuf.mapped);
@@ -1015,6 +1114,7 @@ int VMX_VulkanEncodeFromDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
 	memcpy(ubo.Recip, qp.recip, sizeof(ubo.Recip));
 	memcpy(ubo.Scale, qp.scale, sizeof(ubo.Scale));
 	memcpy(ctx->encUboBuf.mapped, &ubo, sizeof(ubo));
+	FlushBuf(ctx->device, ctx->encUboBuf);
 
 	return RunEncode(ctx, vmx, ctx->encPipeline, srcBgraDeviceBuf, static_cast<uint32_t>(qp.alignedHeight >> 3),
 	                 hasAlpha ? 4 : 3, dstBitstream, maxBitstreamLen, outNonOpaque, outTiming, t0);
@@ -1057,6 +1157,7 @@ static int EncodeSemiPlanar420(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
 	memcpy(ubo.Recip, qp.recip, sizeof(ubo.Recip));
 	memcpy(ubo.Scale, qp.scale, sizeof(ubo.Scale));
 	memcpy(ctx->encUboBuf.mapped, &ubo, sizeof(ubo));
+	FlushBuf(ctx->device, ctx->encUboBuf);
 
 	return RunEncode(ctx, vmx, ctx->encNv12Pipeline, srcNv12DeviceBuf, static_cast<uint32_t>(qp.alignedHeight >> 3),
 	                 3, dstBitstream, maxBitstreamLen, nullptr, outTiming, t0);
@@ -1116,6 +1217,7 @@ static int EncodeP216Common(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
 	memcpy(ubo.Recip, qp.recip, sizeof(ubo.Recip));
 	memcpy(ubo.Scale, qp.scale, sizeof(ubo.Scale));
 	memcpy(ctx->encUboBuf.mapped, &ubo, sizeof(ubo));
+	FlushBuf(ctx->device, ctx->encUboBuf);
 
 	return RunEncode(ctx, vmx, ctx->encP216Pipeline, srcDeviceBuf, static_cast<uint32_t>(qp.alignedHeight >> 3),
 	                 hasAlpha ? 4 : 3, dstBitstream, maxBitstreamLen, outNonOpaque, outTiming, t0);
@@ -1186,6 +1288,9 @@ VMX_ERR VMX_VulkanDecodeToDeviceBuffer(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx
 	}
 	memcpy(ubo.Dequant, qp.dequant, sizeof(ubo.Dequant));
 	memcpy(ctx->decUboBuf.mapped, &ubo, sizeof(ubo));
+	FlushBuf(ctx->device, ctx->decHdrBuf);
+	FlushBuf(ctx->device, ctx->decAcBuf);
+	FlushBuf(ctx->device, ctx->decUboBuf);
 
 	VkDescriptorBufferInfo bi[4] = {
 		{ ctx->decHdrBuf.buf, 0, VK_WHOLE_SIZE },
@@ -1290,9 +1395,14 @@ static VMX_ERR DecodeP216Common(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
 	ubo.StridePixels = strideBytes; // P216/PA16 shader interprets StridePixels as strideBytes
 	ubo.ColorSpace = static_cast<uint32_t>(qp.colorSpace);
 	ubo.HasAlpha = hasAlpha ? 1u : 0u;
-	// Match CPU 16-bit decode DC-only behavior: AVX2 (width%32==0) uses DC broadcast shortcut;
-	// 128-bit fallback (!avx2 or width%32!=0) runs full IDCT even for DC-only blocks.
+#if defined(ARM64) || defined(__aarch64__) || defined(_M_ARM64)
+	// ARM64 NEON 16-bit decode (VMX_DecodePlaneInternal128_16) always uses DC broadcast for DC-only blocks.
+	ubo.Reserved0 = 0u;
+#else
+	// Match x86 CPU 16-bit decode DC-only behavior: AVX2 (width%32==0) uses DC broadcast shortcut;
+	// 128-bit SSE fallback (!avx2 or width%32!=0) runs full IDCT even for DC-only blocks.
 	ubo.Reserved0 = (!vmx->avx2 || (qp.width % 32) != 0) ? 1u : 0u;
+#endif
 	for (int p = 0; p < 4; p++)
 	{
 		ubo.PlaneBlockCols[p] = ctx->layout[p].blockCols;
@@ -1301,6 +1411,9 @@ static VMX_ERR DecodeP216Common(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
 	}
 	memcpy(ubo.Dequant, qp.dequant, sizeof(ubo.Dequant));
 	memcpy(ctx->decUboBuf.mapped, &ubo, sizeof(ubo));
+	FlushBuf(ctx->device, ctx->decHdrBuf);
+	FlushBuf(ctx->device, ctx->decAcBuf);
+	FlushBuf(ctx->device, ctx->decUboBuf);
 
 	VkDescriptorBufferInfo bi[4] = {
 		{ ctx->decHdrBuf.buf, 0, VK_WHOLE_SIZE },
@@ -1413,6 +1526,8 @@ bool VMX_VulkanCopyBufferSync(VMX_VulkanContext* ctx, VkBuffer src, VkBuffer dst
 // Multi-slot asynchronous pipelined encode ring
 // ===========================================================================
 
+enum class RingInputKind : uint8_t { BGRA = 0, P216 = 1, NV12 = 2, NV21 = 3 };
+
 struct RingSlot {
 	GpuBuf srcDevBuf;
 	GpuBuf srcHostBuf;
@@ -1435,10 +1550,18 @@ struct RingSlot {
 	int lastColorSpace = -1;
 	int lastDcShift = -1;
 	uint32_t lastStridePixels = 0;
+	uint32_t lastStrideUV = 0;
+	uint32_t lastUvOffset = 0;
+	RingInputKind lastKind = RingInputKind::BGRA;
 	int submittedQuality = 80;
 	int submittedDcShift = 0;
+	RingInputKind submittedKind = RingInputKind::BGRA;
+	uint32_t submittedStrideY = 0;
+	uint32_t submittedStrideUV = 0;
+	uint32_t submittedUvOffset = 0;
 	bool inFlight = false;
 	bool usedHostStaging = false;
+	bool hostIsDeviceLocal = false;
 	bool workNeedsZero = true;
 	double submitT0 = 0.0;
 };
@@ -1489,7 +1612,9 @@ static void UpdateSlotSrcDescriptor(VkDevice dev, RingSlot& s, VkBuffer srcBuf)
 
 static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int slotIndex,
                                    VkBuffer srcBuf, uint32_t strideParam, bool copyFromHost,
-                                   VkPipeline encPipe)
+                                   VkPipeline encPipe, RingInputKind kind = RingInputKind::BGRA,
+                                   uint32_t strideUVBytes = 0, uint32_t uvOffsetBytes = 0,
+                                   VkDeviceSize copyBytes = 0)
 {
 	RingSlot& s = ring->slots[slotIndex];
 	if (s.inFlight) return false;
@@ -1501,7 +1626,8 @@ static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx
 	const double t0 = NowMs();
 
 	if (qp.quality != s.lastQuality || qp.colorSpace != s.lastColorSpace || qp.dcShift != s.lastDcShift ||
-	    strideParam != s.lastStridePixels)
+	    strideParam != s.lastStridePixels || kind != s.lastKind ||
+	    strideUVBytes != s.lastStrideUV || uvOffsetBytes != s.lastUvOffset)
 	{
 		EncodeParamsUBO ubo{};
 		ubo.Width = static_cast<uint32_t>(qp.width);
@@ -1509,9 +1635,10 @@ static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx
 		ubo.AlignedHeight = static_cast<uint32_t>(qp.alignedHeight);
 		ubo.StridePixels = strideParam;
 		ubo.SliceCount = ring->sliceCount;
-		ubo.ColorSpace = static_cast<uint32_t>(qp.colorSpace);
+		const bool is420 = (kind == RingInputKind::NV12 || kind == RingInputKind::NV21);
+		ubo.ColorSpace = is420 ? strideUVBytes : static_cast<uint32_t>(qp.colorSpace);
 		ubo.DcShift = static_cast<uint32_t>(qp.dcShift);
-		ubo.HasAlpha = ring->hasAlpha ? 1u : 0u;
+		ubo.HasAlpha = is420 ? uvOffsetBytes : (ring->hasAlpha ? 1u : 0u);
 		for (int p = 0; p < ring->planes; p++)
 		{
 			ubo.PlaneBlockCols[p] = ring->layout[p].blockCols;
@@ -1519,18 +1646,25 @@ static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx
 			ubo.PlaneAcBase[p] = ring->acBase[p];
 			ubo.PlaneSliceAcStride[p] = ring->layout[p].sliceAcWordStride;
 		}
+		if (is420) ubo.PlaneBlockCols[3] = (kind == RingInputKind::NV21) ? 1u : 0u;
 		memcpy(ubo.Corr, qp.corr, sizeof(ubo.Corr));
 		memcpy(ubo.Recip, qp.recip, sizeof(ubo.Recip));
 		memcpy(ubo.Scale, qp.scale, sizeof(ubo.Scale));
 		memcpy(s.encUboBuf.mapped, &ubo, sizeof(ubo));
+		FlushBuf(ring->ctx->device, s.encUboBuf);
 		s.lastQuality = qp.quality;
 		s.lastColorSpace = qp.colorSpace;
 		s.lastDcShift = qp.dcShift;
 		s.lastStridePixels = strideParam;
+		s.lastKind = kind;
+		s.lastStrideUV = strideUVBytes;
+		s.lastUvOffset = uvOffsetBytes;
 	}
 
+	if (copyFromHost) FlushBuf(ring->ctx->device, s.srcHostBuf);
 	UpdateSlotSrcDescriptor(ring->ctx->device, s, srcBuf);
 	static_cast<uint32_t*>(s.lensHostBuf.mapped)[2u * ring->sliceCount] = 0u;
+	FlushBuf(ring->ctx->device, s.lensHostBuf);
 
 	vkResetFences(ring->ctx->device, 1, &s.fence);
 	vkResetCommandBuffer(s.cmdBuf, 0);
@@ -1538,9 +1672,9 @@ static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx
 	cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(s.cmdBuf, &cbbi);
 
-	if (copyFromHost)
+	if (copyFromHost && !s.hostIsDeviceLocal)
 	{
-		VkBufferCopy copy{ 0, 0, ring->imgBytes };
+		VkBufferCopy copy{ 0, 0, copyBytes ? copyBytes : ring->imgBytes };
 		vkCmdCopyBuffer(s.cmdBuf, s.srcHostBuf.buf, s.srcDevBuf.buf, 1, &copy);
 	}
 	vkCmdFillBuffer(s.cmdBuf, s.cursorDevBuf.buf, 0, s.cursorDevBuf.size, 0);
@@ -1609,8 +1743,35 @@ static bool SubmitRingSlotInternal(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx
 	s.usedHostStaging = copyFromHost;
 	s.submittedQuality = qp.quality;
 	s.submittedDcShift = qp.dcShift;
+	s.submittedKind = kind;
+	s.submittedStrideY = strideParam;
+	s.submittedStrideUV = strideUVBytes;
+	s.submittedUvOffset = uvOffsetBytes;
 	s.submitT0 = t0;
 	return true;
+}
+
+// Returns true when the device exposes a large (>= minHeapBytes) DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT
+// heap (Resizable BAR on discrete GPUs), avoiding legacy 256 MB small-BAR heaps that could be exhausted by
+// multi-slot 4K/8K frame buffers.
+static bool HasLargeDeviceLocalHostHeap(VkPhysicalDevice phys, VkDeviceSize minHeapBytes)
+{
+	VkPhysicalDeviceMemoryProperties mp{};
+	vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+	const VkMemoryPropertyFlags req =
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+		VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+	{
+		if ((mp.memoryTypes[i].propertyFlags & req) == req)
+		{
+			const uint32_t h = mp.memoryTypes[i].heapIndex;
+			if (h < mp.memoryHeapCount && mp.memoryHeaps[h].size >= minHeapBytes)
+				return true;
+		}
+	}
+	return false;
 }
 
 VMX_VulkanEncodeRing* VMX_VulkanCreateEncodeRing(VMX_VulkanContext* ctx, VMX_INSTANCE* vmx,
@@ -1701,19 +1862,36 @@ VMX_VulkanEncodeRing* VMX_VulkanCreateEncodeRing(VMX_VulkanContext* ctx, VMX_INS
 	const VkDeviceSize streamBytes = static_cast<VkDeviceSize>(ring->sliceCount) * (ring->dcSliceWords + ring->acSliceWords) * 4u;
 	const VkDeviceSize lensBytes = (2u * ring->sliceCount + 1u) * sizeof(uint32_t);
 
+	const VkDeviceSize minRebarBytes = static_cast<VkDeviceSize>(ring->imgBytes) * static_cast<VkDeviceSize>(depth) * 4u > (512ull << 20)
+		? static_cast<VkDeviceSize>(ring->imgBytes) * static_cast<VkDeviceSize>(depth) * 4u
+		: (512ull << 20);
+	const bool tryDirectDeviceHost = enableHostStaging &&
+		(ctx->isIntegratedGpu || HasLargeDeviceLocalHostHeap(ctx->physDev, minRebarBytes));
+
 	ring->slots.resize(depth);
 	for (int i = 0; i < depth; i++)
 	{
 		RingSlot& s = ring->slots[i];
 		if (enableHostStaging)
 		{
-			if (!AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
-			              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-			              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.srcDevBuf) ||
-			    !AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
-			              VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-			              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-			              0, true, s.srcHostBuf))
+			// On unified-memory integrated/mobile GPUs and ReBAR-enabled discrete GPUs, allocate a single
+			// DEVICE_LOCAL | HOST_VISIBLE storage buffer so the compute shader reads host writes directly
+			// without a staging-to-VRAM vkCmdCopyBuffer pass.
+			if (tryDirectDeviceHost &&
+			    AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
+			             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			             0, true, s.srcHostBuf))
+			{
+				s.hostIsDeviceLocal = true;
+			}
+			else if (!AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
+			                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, false, s.srcDevBuf) ||
+			         !AllocBuf(ctx->physDev, ctx->device, ring->imgBytes,
+			                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			                   0, true, s.srcHostBuf))
 			{
 				VMX_VulkanDestroyEncodeRing(ring);
 				return nullptr;
@@ -1750,6 +1928,7 @@ VMX_VulkanEncodeRing* VMX_VulkanCreateEncodeRing(VMX_VulkanContext* ctx, VMX_INS
 			return nullptr;
 		}
 		memcpy(s.entUboBuf.mapped, &entUboVal, sizeof(entUboVal));
+		FlushBuf(ctx->device, s.entUboBuf);
 
 		VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
 		dsai.descriptorPool = ring->descPool;
@@ -1893,7 +2072,21 @@ bool VMX_VulkanEncodeRingSubmitP216DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_
 {
 	if (!ring || !vmx || !srcP216DeviceBuf || strideBytes < static_cast<uint32_t>(ring->width) * 2u) return false;
 	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return false;
-	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcP216DeviceBuf, strideBytes, false, ring->ctx->encP216Pipeline);
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcP216DeviceBuf, strideBytes, false,
+	                              ring->ctx->encP216Pipeline, RingInputKind::P216);
+}
+
+bool VMX_VulkanEncodeRingSubmitNV12DeviceBuffer(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                                int slotIndex, VkBuffer srcNv12DeviceBuf,
+                                                uint32_t strideYBytes, uint32_t strideUVBytes,
+                                                uint32_t uvOffsetBytes, bool nv21)
+{
+	if (!ring || !vmx || !srcNv12DeviceBuf || ring->hasAlpha || (ring->height & 1) != 0) return false;
+	if (strideYBytes < static_cast<uint32_t>(ring->width) || strideUVBytes < static_cast<uint32_t>(ring->width)) return false;
+	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return false;
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcNv12DeviceBuf, strideYBytes, false,
+	                              ring->ctx->encNv12Pipeline, nv21 ? RingInputKind::NV21 : RingInputKind::NV12,
+	                              strideUVBytes, uvOffsetBytes);
 }
 
 bool VMX_VulkanEncodeRingSubmitHost(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
@@ -1920,7 +2113,74 @@ bool VMX_VulkanEncodeRingSubmitHost(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vm
 				memcpy(dst + static_cast<size_t>(y) * rowBytes, srcHostPixels + static_cast<size_t>(y) * strideBytes, rowBytes);
 		}
 	}
-	return SubmitRingSlotInternal(ring, vmx, slotIndex, s.srcDevBuf.buf, static_cast<uint32_t>(ring->width), true, ring->ctx->encPipeline);
+	VkBuffer srcBuf = s.hostIsDeviceLocal ? s.srcHostBuf.buf : s.srcDevBuf.buf;
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcBuf, static_cast<uint32_t>(ring->width), true,
+	                              ring->ctx->encPipeline, RingInputKind::BGRA);
+}
+
+bool VMX_VulkanEncodeRingSubmitNV12Host(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx,
+                                        int slotIndex, const BYTE* srcHostPixels,
+                                        uint32_t strideYBytes, uint32_t strideUVBytes,
+                                        uint32_t uvOffsetBytes, bool nv21)
+{
+	if (!ring || !vmx || !ring->hasHostStaging || ring->hasAlpha || (ring->height & 1) != 0) return false;
+	if (slotIndex < 0 || slotIndex >= static_cast<int>(ring->slots.size())) return false;
+	RingSlot& s = ring->slots[slotIndex];
+	if (s.inFlight) return false;
+
+	const uint32_t w = static_cast<uint32_t>(ring->width);
+	const uint32_t h = static_cast<uint32_t>(ring->height);
+	const uint32_t sY = strideYBytes ? strideYBytes : w;
+	const uint32_t sUV = strideUVBytes ? strideUVBytes : sY;
+	if (sY < w || sUV < w) return false;
+	// Compute offsets before narrowing. A wrapped row address can also reach the CPU fallback.
+	const uint64_t yEnd = static_cast<uint64_t>(sY) * (h - 1u) + w;
+	const uint64_t offset = uvOffsetBytes ? uvOffsetBytes : static_cast<uint64_t>(sY) * h;
+	const uint64_t uvEnd = offset + static_cast<uint64_t>(sUV) * (h / 2u - 1u) + w;
+	if (offset < yEnd || uvEnd > UINT32_MAX) return false;
+	const uint32_t uvOff = static_cast<uint32_t>(offset);
+
+	uint32_t outSY = sY;
+	uint32_t outSUV = sUV;
+	uint32_t outUvOff = uvOff;
+	VkDeviceSize totalBytes = 0;
+	if (srcHostPixels != nullptr)
+	{
+		outSY = w;
+		outSUV = w;
+		outUvOff = w * h;
+		totalBytes = static_cast<VkDeviceSize>(w) * h * 3u / 2u;
+		BYTE* dst = static_cast<BYTE*>(s.srcHostBuf.mapped);
+		if (sY == w)
+		{
+			memcpy(dst, srcHostPixels, static_cast<size_t>(w) * h);
+		}
+		else
+		{
+			for (uint32_t y = 0; y < h; y++)
+				memcpy(dst + static_cast<size_t>(y) * w, srcHostPixels + static_cast<size_t>(y) * sY, w);
+		}
+		const BYTE* srcUV = srcHostPixels + uvOff;
+		BYTE* dstUV = dst + outUvOff;
+		if (sUV == w)
+		{
+			memcpy(dstUV, srcUV, static_cast<size_t>(w) * (h / 2u));
+		}
+		else
+		{
+			for (uint32_t y = 0; y < h / 2u; y++)
+				memcpy(dstUV + static_cast<size_t>(y) * w, srcUV + static_cast<size_t>(y) * sUV, w);
+		}
+	}
+	else
+	{
+		if (uvEnd > ring->imgBytes) return false;
+		totalBytes = static_cast<VkDeviceSize>(uvEnd);
+	}
+	VkBuffer srcBuf = s.hostIsDeviceLocal ? s.srcHostBuf.buf : s.srcDevBuf.buf;
+	return SubmitRingSlotInternal(ring, vmx, slotIndex, srcBuf, outSY, true,
+	                              ring->ctx->encNv12Pipeline, nv21 ? RingInputKind::NV21 : RingInputKind::NV12,
+	                              outSUV, outUvOff, totalBytes);
 }
 
 // Reads this slot's compact blocks (written by the encode pass, left untouched by the entropy pass)
@@ -1969,7 +2229,10 @@ static bool RingReadbackCompactBlocks(VMX_VulkanEncodeRing* ring, RingSlot& s)
 		std::lock_guard<std::mutex> lk(ctx->queueMtx);
 		if (vkQueueSubmit(ctx->queue, 1, &si, s.fence) != VK_SUCCESS) return false;
 	}
-	return vkWaitForFences(ctx->device, 1, &s.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+	if (vkWaitForFences(ctx->device, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+	InvalidateBuf(ctx->device, ring->fbHdrHost);
+	InvalidateBuf(ctx->device, ring->fbAcHost);
+	return true;
 }
 
 int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int slotIndex,
@@ -1990,6 +2253,8 @@ int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int 
 	s.inFlight = false;
 	const double t1 = NowMs();
 
+	InvalidateBuf(ring->ctx->device, s.cursorHostBuf);
+	InvalidateBuf(ring->ctx->device, s.lensHostBuf);
 	const uint32_t* cursors = static_cast<const uint32_t*>(s.cursorHostBuf.mapped);
 	if (outNonOpaque) *outNonOpaque = (cursors[4u * ring->sliceCount] != 0u);
 
@@ -2016,12 +2281,30 @@ int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int 
 		// Rare slice stream overflow: work buffer may contain nonzero residue; zero it on next submit.
 		s.workNeedsZero = true;
 		int fbBytes = 0;
-		if (s.usedHostStaging && s.srcHostBuf.mapped)
+		auto reencodeFromHostSlot = [&]() -> int {
+			if (!s.usedHostStaging || !s.srcHostBuf.mapped) return 0;
+			InvalidateBuf(ring->ctx->device, s.srcHostBuf);
+			BYTE* srcBytes = static_cast<BYTE*>(s.srcHostBuf.mapped);
+			VMX_ERR err = VMX_ERR_UNKNOWN;
+			if (s.submittedKind == RingInputKind::NV12)
+				err = VMX_EncodeNV12(vmx, srcBytes, static_cast<int>(s.submittedStrideY),
+				                     srcBytes + s.submittedUvOffset, static_cast<int>(s.submittedStrideUV), 0);
+			else if (s.submittedKind == RingInputKind::NV21)
+				err = VMX_EncodeNV21(vmx, srcBytes, static_cast<int>(s.submittedStrideY),
+				                     srcBytes + s.submittedUvOffset, static_cast<int>(s.submittedStrideUV), 0);
+			else
+				err = ring->hasAlpha
+					? VMX_EncodeBGRA(vmx, srcBytes, ring->width * 4, 0)
+					: VMX_EncodeBGRX(vmx, srcBytes, ring->width * 4, 0);
+			return (err == VMX_ERR_OK) ? VMX_SaveTo(vmx, dstBitstream, maxBitstreamLen) : 0;
+		};
+		// On discrete ReBAR VRAM, CPU reads over PCIe BAR MMIO are uncached, so prefer DMA readback of the
+		// slot's already-quantized compact blocks into cached host RAM.
+		const bool preferHostReencode = s.usedHostStaging && s.srcHostBuf.mapped &&
+		                                (!s.hostIsDeviceLocal || ring->ctx->isIntegratedGpu);
+		if (preferHostReencode)
 		{
-			VMX_ERR err = ring->hasAlpha
-				? VMX_EncodeBGRA(vmx, static_cast<BYTE*>(s.srcHostBuf.mapped), ring->width * 4, 0)
-				: VMX_EncodeBGRX(vmx, static_cast<BYTE*>(s.srcHostBuf.mapped), ring->width * 4, 0);
-			if (err == VMX_ERR_OK) fbBytes = VMX_SaveTo(vmx, dstBitstream, maxBitstreamLen);
+			fbBytes = reencodeFromHostSlot();
 		}
 		else if (RingReadbackCompactBlocks(ring, s))
 		{
@@ -2037,6 +2320,10 @@ int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int 
 			}
 			if (VMX_EncodeFromCompactBlocks(vmx, hp, ring->planes, 0) == VMX_ERR_OK)
 				fbBytes = VMX_SaveTo(vmx, dstBitstream, maxBitstreamLen);
+		}
+		else
+		{
+			fbBytes = reencodeFromHostSlot();
 		}
 		finishFrame(fbBytes);
 		const double t2 = NowMs();
@@ -2056,6 +2343,8 @@ int VMX_VulkanEncodeRingWait(VMX_VulkanEncodeRing* ring, VMX_INSTANCE* vmx, int 
 	const BYTE* out = static_cast<const BYTE*>(s.outHostBuf.mapped);
 	const size_t dcStride = static_cast<size_t>(ring->dcSliceWords) * 4u;
 	const size_t acStride = static_cast<size_t>(ring->acSliceWords) * 4u;
+	InvalidateSliceStreams(ring->ctx->device, ring->ctx->nonCoherentAtomSize, s.outHostBuf,
+	                       ring->sliceCount, dcStride, acStride, lens);
 	size_t readBytes = 0;
 	for (uint32_t i = 0; i < 2u * ring->sliceCount; i++) readBytes += lens[i];
 
