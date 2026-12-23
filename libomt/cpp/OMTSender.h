@@ -24,6 +24,7 @@
 #include "OMTConstants.h"
 #include "OMTProtocol.h"   // FrameHeader / VideoExtHeader: the declaration built by buildVideoHeaders
 #include "OMTChannel.h"
+#include "OMTPerfHint.h"
 
 // Forward declare VMX instance only (struct is fine)
 struct VMX_INSTANCE;
@@ -287,6 +288,14 @@ private:
     int gpuRefusedHeight_ = 0;
     std::string gpuNote_;
     EncodePathInfo pathInfo_;         // counters and last timings, under encoderMutex_
+    // Performance hint session for the CPU encode: the thread that calls encodeFrame() plus the
+    // codec's worker threads. Opened on the first CPU encode of an instance (and again if frames
+    // start arriving on another thread), closed with the instance. All under encoderMutex_.
+    PerfHintSession perfHint_;
+    bool perfHintTried_ = false;
+    int32_t perfHintCallerTid_ = 0;
+    int64_t perfHintTargetNs_ = 0;
+    void ensurePerfHintLocked();
     // Runs under encoderMutex_. Returns the encoded length, or 0 to send the frame to the CPU.
     int tryGpuEncodeLocked(const MediaFrame& frame);
     

@@ -378,6 +378,10 @@ bool Sender::createEncoder(int width, int height, int frameRate, int colorSpace,
     currentColorSpace_ = colorSpace;
 
     encodeBuffer_.resize(encodeBufferCapacity(width, height));
+    // The codec may use up to half of each frame interval. Asking for less makes the system hold
+    // a higher clock than the frame rate needs; asking for the whole interval leaves no room for
+    // the send and lets latency grow.
+    perfHintTargetNs_ = frameRate > 0 ? 1000000000LL / frameRate / 2 : 16666666LL;
 
     LOGI("Encoder created: %dx%d, colorspace=%d, profile=%d", width, height, colorSpace,
          static_cast<int>(currentProfile_));
@@ -385,6 +389,8 @@ bool Sender::createEncoder(int width, int height, int frameRate, int colorSpace,
 }
 
 void Sender::destroyEncoder() {
+    perfHint_.close();          // its worker threads go with the instance
+    perfHintTried_ = false;
     if (vmxInstance_) {
         VMX_Destroy(vmxInstance_);
         vmxInstance_ = nullptr;
@@ -395,6 +401,26 @@ void Sender::destroyEncoder() {
     // The GPU context outlives encoders (it is per device, not per size); only the per-size refusal
     // is forgotten. VMX_VulkanPrepare re-sizes its buffers for the next instance on first use.
     gpuRefusedWidth_ = gpuRefusedHeight_ = 0;
+}
+
+void Sender::ensurePerfHintLocked() {
+    if (!vmxInstance_ || !PerfHintSession::available()) return;
+    const int32_t caller = PerfHintSession::currentThreadId();
+    if (perfHintTried_ && caller == perfHintCallerTid_) return;
+    perfHintTried_ = true;
+    perfHintCallerTid_ = caller;
+    // The calling thread encodes slices too, so it goes first; then every codec worker.
+    int32_t tids[33] = {caller};
+    int ids[32];
+    const int workers = VMX_GetThreadIds(vmxInstance_, ids, 32);
+    size_t count = 1;
+    for (int i = 0; i < workers; i++)
+        if (ids[i] > 0 && ids[i] != caller) tids[count++] = ids[i];
+    if (perfHint_.open(tids, count, perfHintTargetNs_)) {
+        LOGI("Encode performance hint: %zu threads, target %.1f ms", count, perfHintTargetNs_ / 1e6);
+    } else {
+        LOGI("Encode performance hint: session refused, encoding without it");
+    }
 }
 
 EncoderIdentity Sender::encoderIdentity() const {
@@ -453,6 +479,7 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
                     gpu_.reset();   // the setting went off: give the GPU memory back
                     pathInfo_.gpuDevice.clear();
                 }
+                ensurePerfHintLocked();
                 BYTE* y = data;
                 BYTE* chroma = data + (frame.stride * frame.height);
                 err = (frame.codec == Codec::NV21)
@@ -494,8 +521,9 @@ int Sender::encodeFrame(const MediaFrame& frame, EncoderIdentity* used) {
     }
     pathInfo_.cpuFrames++;
     pathInfo_.lastPath = 1;
-    pathInfo_.lastEncodeMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart).count();
+    const auto cpuTime = std::chrono::steady_clock::now() - cpuStart;
+    pathInfo_.lastEncodeMs = std::chrono::duration<double, std::milli>(cpuTime).count();
+    perfHint_.report(std::chrono::duration_cast<std::chrono::nanoseconds>(cpuTime).count());
     return encodedLen;
 }
 

@@ -105,6 +105,7 @@ VMX_API VMX_ERR VMX_EncodeYUY2(VMX_INSTANCE*, BYTE*, int, int) { return stub_enc
 VMX_API VMX_ERR VMX_EncodeNV12(VMX_INSTANCE*, BYTE*, int, BYTE*, int, int) { return stub_encode(); }
 VMX_API VMX_ERR VMX_EncodeNV21(VMX_INSTANCE*, BYTE*, int, BYTE*, int, int) { return stub_encode(); }
 
+VMX_API int VMX_GetThreadIds(VMX_INSTANCE*, int*, int) { return 0; }
 VMX_API int VMX_SaveTo(VMX_INSTANCE* instance, BYTE* dst, int maxLen) {
     ++qa_stub::saveCalls;
     if (!instance || !dst || maxLen <= 0) return 0;

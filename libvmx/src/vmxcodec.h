@@ -576,6 +576,18 @@ VMX_API int VMX_GetThreads(VMX_INSTANCE* instance);
 */
 VMX_API void VMX_SetThreads(VMX_INSTANCE* instance, int numThreads);
 
+/**
+* Get the kernel thread ids of the instance's worker threads, for example to add them to an Android
+* performance hint session together with the thread that calls the encode functions.
+* Do not call it while the same instance is encoding or decoding on another thread.
+* The ids change when VMX_SetThreads changes the thread count.
+* @param[in] instance The instance created using VMX_Create
+* @param[out] ids Receives up to maxIds thread ids
+* @param[in] maxIds Size of ids
+* @return The number of ids written. 0 on platforms other than Linux and Android.
+*/
+VMX_API int VMX_GetThreadIds(VMX_INSTANCE* instance, int* ids, int maxIds);
+
 VMX_API int VMX_Test(VMX_INSTANCE* instance, short* src, short* dst);
 
 #ifdef __cplusplus
