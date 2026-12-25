@@ -30,6 +30,8 @@
 #include <thread>
 #if defined(__linux__) || defined(__ANDROID__)
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #include <atomic>
 #include <chrono>
@@ -1517,6 +1519,20 @@ VMX_API int VMX_GetThreads(VMX_INSTANCE* instance)
 {
 	if (!instance) return 0;
 	return instance->Threads;
+}
+VMX_API int VMX_GetThreadIds(VMX_INSTANCE* instance, int* ids, int maxIds)
+{
+#if defined(__linux__) || defined(__ANDROID__)
+	if (!instance || !instance->Tasks || !ids || maxIds <= 0) return 0;
+	const int n = instance->Tasks->numThreads < maxIds ? instance->Tasks->numThreads : maxIds;
+	//Each worker reports its own id: the ids exist only inside the threads.
+	for (int i = 0; i < n; i++) instance->Tasks->tasks[i]->Push([ids, i] { ids[i] = (int)syscall(SYS_gettid); });
+	for (int i = 0; i < n; i++) instance->Tasks->tasks[i]->Join();
+	return n;
+#else
+	(void)instance; (void)ids; (void)maxIds;
+	return 0;
+#endif
 }
 VMX_API void VMX_SetThreads(VMX_INSTANCE* instance, int numThreads)
 {
